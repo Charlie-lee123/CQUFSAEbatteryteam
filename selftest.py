@@ -3522,9 +3522,13 @@ def check_customization(app: QApplication) -> None:
             _centers = [_measure_ink_center(ctl) for ctl in _form_ctls]
             assert all(v is not None for v in _centers), \
                 f"串口配置栏里有控件没量到文字墨迹：{_centers}"
-            # 目标 = 去掉右侧 24px 箭头后的内容区中线；字形左右墨迹不完全对称，
+            # 目标 = 去掉右侧箭头区后的内容区中线；字形左右墨迹不完全对称，
             # 留 4px 容差（真机实测四行都落在 target-2.5~+0.5）。
-            _targets = [(ctl.width() - 24) / 2.0 for ctl in _form_ctls]
+            # ⛔ 箭头区宽读常量，别写死：2026-11-28 收 chrome 时它从 24 → 20
+            #    （ui_theme 的 QComboBox::drop-down 与 ChevronComboBox.ARROW_W
+            #    同步），写死会让这条断言整体偏 2px 假挂。
+            from ui_controls import ChevronComboBox as _CB
+            _targets = [(ctl.width() - _CB.ARROW_W) / 2.0 for ctl in _form_ctls]
             _offsets = [round(c - t, 1) for c, t in zip(_centers, _targets)]
             assert all(abs(o) <= 4 for o in _offsets), \
                 (f"串口配置栏四行参数的文字没居中："

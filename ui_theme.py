@@ -719,8 +719,17 @@ QComboBox, QSpinBox {
        padding（_fit_text_vertical）；数字框/可编辑下拉框的行内编辑框则由
        _place_edit 直接摆位。这一条只管外观与尺寸。
        ⚠️ 上下之和必须仍是 12 —— 框高 = min-height 20 + 12 + 边框 2 = 34，
-       改了这个和就得连 min/max-height 一起动。 */
-    padding: 6px 10px 6px 12px;
+       改了这个和就得连 min/max-height 一起动。
+       **左右**（2026-11-28 用户「这种还是大了」，选了「收 chrome 内边距」）：
+       原先是 12/10，实测 chrome = 边框 2 + 左 12 + 右 10 + 箭头区 24 = 48，
+       三只下拉框的内容区只剩 72/38/52，框看着空。收到 8/8 后 chrome = 42，
+       同一段文字需要的总宽少 6px。⚠️ 三处必须同步，否则只有一部分框变窄：
+         · 本行（全局基准）；
+         · ui_controls.ChevronComboBox._fit_text_vertical（它按实例写
+           ``padding: ..px 8px ..px 8px``，右/左都硬编码，漏改会把全局改回来）；
+         · ui_controls.ChevronComboBox.EDIT_TARGET_X（可编辑框的墨迹左缘 =
+           edit.x + 2，要和非编辑框的 边框1 + 左内边距8 = 9 对齐 → 7）。 */
+    padding: 6px 8px 6px 8px;
     min-height: 20px;
     max-height: 20px;
     color: @ink@;
@@ -752,7 +761,7 @@ QProgressBar::chunk {
    之后，**不可编辑**的下拉框文字会改成**居中** —— 于是同一栏里"1""8""none"
    居中、"115200"（可编辑，文字在 QLineEdit 里）和"5000 行"（QSpinBox，行内
    编辑框）左对齐，五行的文字左边缘参差不齐。text-align 是 QSS 对下拉框生效
-   的属性，加这一条它们就都从 padding-left 的 12px 起排了。 */
+   的属性，加这一条它们就都从 padding-left 的 8px 起排了。 */
 QComboBox {
     text-align: left;
 }
@@ -796,9 +805,13 @@ QComboBox:disabled, QSpinBox:disabled {
     border-color: @line@;
 }
 
+/* 箭头区宽 20px（原 24，2026-11-28 收 chrome）：这个值同时决定
+   QStyle 给 SC_ComboBoxEditField 让出多少宽，所以必须与 ChevronComboBox.ARROW_W
+   一致 —— 只改一边会让文字被画到箭头底下（或反过来，右边多空一截）。
+   自绘的 chevron 是 11px 字形居中，20px 的格子左右各余 4.5px，不会挤。 */
 QComboBox::drop-down {
     border: none;
-    width: 24px;
+    width: 20px;
 }
 
 /* 箭头不由 QSS 画：QSS 的三角靠"零尺寸 + 彩色边框"拼，Fusion 下常被挤成一个小方块。

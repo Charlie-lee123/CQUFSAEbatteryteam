@@ -1265,7 +1265,7 @@ class ChevronComboBox(QComboBox):
        一行都不变 —— 波特率"115200"这种短文本分两行反而是灾难。
     """
 
-    ARROW_W = 24
+    ARROW_W = 20
     GLYPH_PX = 11
     # 两行模式下的行高（逻辑像素）：两行文字 + 一点行距。
     TWO_LINE_ROW_H = 15
@@ -1273,11 +1273,12 @@ class ChevronComboBox(QComboBox):
     delete_requested = Signal(str)
     # 可编辑时内部那层 QLineEdit 的目标 x。Qt 的 QSS 不支持负 margin，样式表
     # 挪不动它，只能像 ChevronSpinBox 那样在事件过滤器里摆。
-    # 目标是让**墨迹左边缘**和不可编辑的下拉框（由 QSS padding-left(12px)+边框
-    # 直接画、落在 13px）齐平。可编辑的文字在 QLineEdit 行盒里另带约 2px 的
-    # 内部左移，实测 edit.x=11 时墨迹正好落在 13px（2026-10-12 逐像素标定，
-    # 探针 devtools/_probe_ink_all.py）。⚠️ 改字号/字体后要重新量。
-    EDIT_TARGET_X = 11
+    # 目标是让**墨迹左边缘**和不可编辑的下拉框（由 QSS padding-left(8px)+边框
+    # 直接画、落在 9px）齐平。可编辑的文字在 QLineEdit 行盒里另带约 2px 的
+    # 内部左移，实测 edit.x=7 时墨迹正好落在 9px（2026-10-12 首次逐像素标定
+    # 为 11↔13；2026-11-28 全局左内边距 12→8，同步减 4）。
+    # ⚠️ 改字号/字体/左内边距后要重新量（探针 devtools/_probe_ink_all.py）。
+    EDIT_TARGET_X = 7
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1517,15 +1518,17 @@ class ChevronComboBox(QComboBox):
         # 基准（全局 QSS）是上下 6/6；位移 s 要把上下各挪 s：上 6+s、下 6-s
         top = 6 + shift
         bottom = 6 - shift
-        # 水平：默认左对齐（padding-left 12）；setCenterText(True) 的实例按字宽
-        # 算左 padding，把墨迹中心摆到"去掉右侧 24px 箭头"的内容区中线。
-        # ⚠️ 只动 left，上下仍是标定值、右侧 10px 不变。
-        left = 12
+        # 水平：默认左对齐（padding-left 8）；setCenterText(True) 的实例按字宽
+        # 算左 padding，把墨迹中心摆到"去掉右侧箭头区"的内容区中线。
+        # ⚠️ 只动 left，上下仍是标定值、右侧 8px 不变。
+        # ⛔ 这里的 8/8 必须与 ui_theme 的 ``QComboBox, QSpinBox { padding }``
+        #    和 EDIT_TARGET_X 三处同步（2026-11-28 收 chrome：12/10 → 8/8）。
+        left = 8
         if self._center_text:
             text_w = self.fontMetrics().horizontalAdvance(text)
             left = max(2, int(round((self.width() - self.ARROW_W - text_w) / 2 - 1)))
         self.setStyleSheet(
-            f"QComboBox {{ padding: {top}px 10px {bottom}px {left}px; }}")
+            f"QComboBox {{ padding: {top}px 8px {bottom}px {left}px; }}")
 
     def resizeEvent(self, event) -> None:
         # 宿主先 resize，编辑框的坐标才是最终值 —— 这里再摆一次（缓存后很便宜）
