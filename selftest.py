@@ -3756,7 +3756,9 @@ def check_customization(app: QApplication) -> None:
                              + _Spin.TEXT_MARGIN[2])
                     assert _need <= _compact_w, \
                         (f"窄基准放不下最坏文本：{_label} 需要 {_need} "
-                         f"> {_compact_w}")
+                         f"> {_compact_w}；诊断 maximum={spec['maximum']!r} "
+                         f"字体={_w.font().family()}/{_w.font().pointSizeF()} "
+                         f"advance={_fm.horizontalAdvance(str(spec['maximum']))}")
                 else:
                     # 带单位的：宽度必须容得下"最大值 + 单位"，否则会截断
                     _fm = _w.fontMetrics()
@@ -3940,8 +3942,33 @@ def check_customization(app: QApplication) -> None:
                     _ax = _a.mapTo(_holder, QPoint(0, 0)).x()
                     _bx = _b.mapTo(_holder, QPoint(0, 0)).x()
                     _gaps.append(_bx - (_ax + _a.width()))
-                assert _gaps and max(_gaps) <= 16, \
-                    f"合并行「{_label_text}」控件被空白缝顶开：gaps={_gaps}"
+                # 2026-11-28「一排分左右两部分」：分组行在中点也放了一枚
+                # stretch，于是相邻 gap 里恰好有一个"组间距"明显更大；其余
+                # 组内 gap 仍须 <=16。未分组的行（电压/温度范围 "~"）只有
+                # 末尾 stretch，全部 gap 仍须 <=16。
+                _spacers = [_lay.itemAt(i).spacerItem()
+                            for i in range(_lay.count())
+                            if _lay.itemAt(i).spacerItem() is not None]
+                if len(_spacers) >= 2:
+                    assert len(_spacers) == 2, \
+                        (f"合并行「{_label_text}」stretch 数 {len(_spacers)}"
+                         f" ≠ 2（中间 + 末尾各一个）")
+                    assert len(_gaps) >= 2, \
+                        f"合并行「{_label_text}」分成两组后 gap 太少：{_gaps}"
+                    _big_i = max(range(len(_gaps)), key=lambda i: _gaps[i])
+                    _inner = [g for i, g in enumerate(_gaps) if i != _big_i]
+                    assert _inner and max(_inner) <= 16, \
+                        (f"合并行「{_label_text}」组内有空白缝顶开：gaps={_gaps}")
+                    # 行自己把字段列撑满时（4 枚开关的时间戳行实测）余量为 0，
+                    # 中间 stretch 分不到空间、全部 gap 都是 spacing；此时
+                    # 上面"两枚 stretch"的结构判据已经证明分成了两组。
+                    if max(_gaps) > 16:
+                        assert _gaps[_big_i] > max(_inner), \
+                            (f"合并行「{_label_text}」没分成间距明显的两组："
+                             f"gaps={_gaps}")
+                else:
+                    assert _gaps and max(_gaps) <= 16, \
+                        f"合并行「{_label_text}」控件被空白缝顶开：gaps={_gaps}"
                 _last = _children[-1]
                 _last_right = (_last.mapTo(_holder, QPoint(0, 0)).x()
                                + _last.width())
@@ -3973,19 +4000,21 @@ def check_customization(app: QApplication) -> None:
             # 6a-1) 外观区那三只下拉框**同宽且左右缘都对齐**（用户 2026-11-21：
             #     「请把框的宽度缩小，而且要对齐」）。以前主题/界面材质是 FIELD_W、
             #     开屏动画按"最长条目 +80"算到 233，右缘差 23px。
-            from ui_settings import COMBO_W
+            from ui_settings import APPEARANCE_COMBO_W, COMBO_W
             appear = [("主题", dialog.cmb_theme),
                       ("界面材质", dialog.cmb_material),
                       ("开屏动画", dialog.cmb_splash)]
+            # 2026-11-28「五个框太大」：主题/界面材质收窄到 APPEARANCE_COMBO_W
+            # (120)，开屏动画保持 COMBO_W (152) —— 它的最长条目「自定义文件…」
+            # 实测 97px，缩到 120 会被截。
+            _expected_w = {"主题": APPEARANCE_COMBO_W,
+                           "界面材质": APPEARANCE_COMBO_W,
+                           "开屏动画": COMBO_W}
             for name, w in appear:
-                assert w.width() == COMBO_W, \
-                    f"{name}下拉框宽 {w.width()} ≠ 统一宽度 {COMBO_W}"
-            # 2026-11-27「这些都可以把两行弄在一行」：界面材质已紧跟主题排在**同一
-            # 行**，它的右缘天然不再与主题/开屏动画对齐（那是旧版式）。现在只要求
-            # 各自独占一行的「主题」「开屏动画」右缘齐；界面材质改钉"排在主题右边"。
-            rights = {left_x(dialog.cmb_theme) + dialog.cmb_theme.width(),
-                      left_x(dialog.cmb_splash) + dialog.cmb_splash.width()}
-            assert len(rights) == 1, f"主题/开屏动画下拉框右缘不齐：{rights}"
+                assert w.width() == _expected_w[name], \
+                    f"{name}下拉框宽 {w.width()} ≠ 应为 {_expected_w[name]}"
+            # 2026-11-28「不要考虑上下对齐了」：主题与开屏动画不再要求右缘齐。
+            # 只钉「界面材质排在主题右边、同属一行」。
             _theme_right = left_x(dialog.cmb_theme) + dialog.cmb_theme.width()
             assert left_x(dialog.cmb_material) > _theme_right, \
                 (f"界面材质没有排到主题右边（应同属一行）："
@@ -3994,7 +4023,7 @@ def check_customization(app: QApplication) -> None:
             # 长度口径（用户 2026-11-27 截图：「材质效果的滑动长条可以弄得和动画
             # 帧率的一样长」）：**不再有 GLASS_ROW_W 这一档固定值**，改成与
             # 「动画帧率」那行同一套结构 —— 滑杆 stretch=1 吃满余量 + 数值标签
-            # 56px，于是两根滑杆等宽、右端对齐。
+            # 同宽数值标签（48px），于是两根滑杆等宽、右端对齐。
             # ⚠️ 旧口径留档（别再往回改）：2026-11-21 要求整行与下拉框同宽 →
             #    收到 176 比下拉栏窄一大截；2026-11-26 又要求「别跟着下拉框缩」。
             #    两次都是拿**固定值**去跟别的控件比，必然漂移。现在的判据是
@@ -4012,14 +4041,16 @@ def check_customization(app: QApplication) -> None:
             _fps_slider = dialog._custom_widgets.get("anim_fps")
             # 数值标签与滑杆行的同一档，否则两根滑杆的右端错开。
             # ⛔ 必须查实测宽度而不是 minimumWidth：stretch=1 的滑杆旁边若有
-            #    一个"最小 56 但内容更宽"的标签，滑杆就会短掉那点差额（实测
+            #    一个"最小 48 但内容更宽"的标签，滑杆就会短掉那点差额（实测
             #    473 vs 454）。只有钉死宽度才能保证任何面板宽度下都等长。
+            #    宽度读 ui_settings 的常量，不写死数字（2026-11-28 从 56 收到 48）。
+            from ui_settings import _SLIDER_LBL_W
             _g_lbl_w = dialog.lbl_glass.width()
             _f_lbl_w = (_fps_slider.parentWidget().layout().itemAt(1).widget()
                         .width() if _fps_slider is not None else _g_lbl_w)
-            assert _g_lbl_w == _f_lbl_w == 56, \
-                (f"两侧数值标签宽 {_g_lbl_w}/{_f_lbl_w} 不都是 56"
-                 f"（标签宽不等 → 滑杆长度不等）")
+            assert _g_lbl_w == _f_lbl_w == _SLIDER_LBL_W, \
+                (f"两侧数值标签宽 {_g_lbl_w}/{_f_lbl_w} 不都是 "
+                 f"{_SLIDER_LBL_W}（标签宽不等 → 滑杆长度不等）")
             assert dialog.slider_glass.minimumWidth() >= 160, \
                 (f"材质效果滑杆最小宽 {dialog.slider_glass.minimumWidth()} < 160，"
                  f"行程太挤拖不动")

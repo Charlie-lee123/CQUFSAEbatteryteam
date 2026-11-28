@@ -566,6 +566,13 @@ QLabel {
     color: @ink_2@;
 }
 
+/* 接收区「编码」：与同排 Switch 自绘文字完全一致（11pt / 400 / ink）。
+   必须靠 objectName 定点覆盖，因为上面的 QLabel 通用规则把字重设成 500、颜色设成 ink_2。 */
+QLabel#rxOptLabel {
+    font-weight: 400;
+    color: @ink@;
+}
+
 QLabel#title {
     /* 卡片标题：苹果式"提一级"—— Semibold + 主文字色 */
     font-weight: 600;

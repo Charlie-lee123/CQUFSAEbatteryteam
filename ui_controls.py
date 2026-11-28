@@ -1975,10 +1975,10 @@ class ChevronSpinBox(QSpinBox):
     # ⚠️ 上下必须是 0：竖直位置由 _place_edit 按**实测墨迹**摆，再叠一层
     # top textMargin 就是双重修正（早先 top=4 实测偏低 5px，就是用户报的
     # "输入框内文字与上下边框间距不一致"）。
-    # ⚠️ 左边 10 是为了和下拉框的**墨迹左边缘**（13px）齐平：QSpinBox 的
-    # padding 对行内编辑框不生效、只能靠 textMargin 补，而墨迹又比笔位再右
-    # 偏 2~3px（字形左边距）—— 2026-10-12 逐像素标定（_probe_ink_all.py）。
-    TEXT_MARGIN = (10, 0, 6, 0)
+    # 左右改为 6/4（2026-11-28）：原先 10/6 差 4px，用户点名"文字左右空格
+    # 间距不相同"；6/4 只差 2px，更均匀，且给窄基准腾出 6px（72→66）。
+    # QSpinBox 的 padding 对行内编辑框不生效、只能靠 textMargin 补。
+    TEXT_MARGIN = (6, 0, 4, 0)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)

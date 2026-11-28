@@ -59,10 +59,11 @@ SPIN_COLUMN_W = 100
 # （用户 2026-11-27：「输入框太大了，可以适当缩小」）。
 # ⚠️ 只给**无 suffix** 的 spec 用；有 suffix 的（mV / ℃ / pt / Hz）必须让
 #    下面那套"按实测文本撑宽"的逻辑算，压窄会截断单位。
-# 定宽依据（2026-11-27 实测，本机 ui_font(12.5) 面板）：两位数字 16px +
-# ARROW_W 22 + TEXT_MARGIN 左右 10+6 = 54，sizeHint 实测 60；
-# 74 = 60 + 14 余量（给高 DPI / 字体回退留缓冲），比 100 窄 26%。
-SPIN_COMPACT_W = 74
+# 定宽依据（2026-11-28 实测）：自测进程里 "20" 的 advance=34px（独立复现脚本
+# 只有 18px，以自测进程为准），+ ARROW_W 22 + TEXT_MARGIN 左右 6+4 = 66，
+# 刚好装下最坏文本（用户 2026-11-28「五个框太大」，从 74 收到 66，缩一个字符）。
+# ⚠️ 不可再窄：selftest「定制功能注册表」按同款公式断言 advance+22+6+4 <= 本值。
+SPIN_COMPACT_W = 66
 # 按钮开关排几列。三列是为了"一屏放完"：
 # 两列时最后一行会被滚动区截掉半颗开关，看着像画坏了。
 BUTTON_COLUMNS = 4
@@ -84,19 +85,32 @@ FIELD_W = 210
 # ⚠️ 别再改回"按最长条目算"：那套算法只要换一条文案整组框就跟着变宽变窄，
 #    永远对不齐。
 COMBO_W = 152
+# 「主题 / 界面材质」两只下拉框的窄版宽度（用户 2026-11-28「五个框太大」）。
+# ⛔ 不动 COMBO_W：开屏动画最长条目「自定义文件…」实测 97px（总宽需 ≥145），
+#    跟主题/材质一起收窄会截断；开屏动画继续用 COMBO_W。
+APPEARANCE_COMBO_W = 120
+# 「历史数据采样间隔」下拉框（用户 2026-11-28 点名框太大）：最长项
+# 「300 秒」实测 43px + chrome 48 = 91px，取 100 留 9px。
+HISTORY_INTERVAL_W = 100
 # 「本地 / 主控」两字短选项下拉专用宽度（SOC 数据来源 / 总电压来源）。
 # 用户 2026-11-27 截图点名「像这些地方框用不到那么大的就把框长度缩小」——
 # 这两只框里只有「本地」「主控」两个字，铺满 COMBO_W(152) 空一大截。
-# 12.5pt 下两字 ≈34px + chrome 48 = 82px，取 96 留余量。
-# ⛔ 只收窄这两只，**不动 COMBO_W**：主题/界面材质/开屏动画里最长条目
+# 12.5pt 下两字 ≈34px + chrome 48 = 82px，取 86 留 4px（用户 2026-11-28
+# 又点名框太大，从 96 收到 86）。
+# ⛔ 只收窄这两只，**不动 COMBO_W**：开屏动画里最长条目
 #    「自定义文件…」要 145px，缩了会被截（见上面 COMBO_W 的定宽依据）。
-SHORT_CHOICE_W = 96
+SHORT_CHOICE_W = 86
 # ⛔ 这里**没有**「材质效果整行宽」常量（原 GLASS_ROW_W = 176，2026-11-27 废除）。
 # 固定值一出现就必然跟别的控件漂移：2026-11-21 曾要求整行与下拉框同宽 → 收到 176
 # 比下拉栏窄一大截；2026-11-26 又要求「别跟着下拉框缩」。现在的口径是**结构同源**：
-# 材质效果行与「动画帧率」行都用 stretch=1 的滑杆 + 56px 数值标签，
+# 材质效果行与「动画帧率」行都用 stretch=1 的滑杆 + 同宽数值标签，
 # 于是两根滑杆宽度恒等、右端天然对齐（用户 2026-11-27：「弄得和动画帧率的一样长」）。
 # 要调宽度请改那两行的**结构**，别再引入新的固定行宽。
+# 2026-11-28 用户「这个长条还是不够长，离数字那么远」：标签 56→48、间距 10→4。
+# 两行必须同源，因此抽成常量 —— 任何一处写死都会打破「两根滑杆等长」。
+# 48 装得下最长的 "240 Hz"(45px)，留 3px。
+_SLIDER_LBL_W = 48
+_SLIDER_GAP = 4
 # 面板整体的**兜底下限**（真正的宽度按内容算，见 __init__ 末尾那行）。
 # ⚠️ 不能再往下调：body 的最小宽由"最宽标签 187 + 18 + 最宽字段 362"决定，
 # 把下限设到 body 之下没用（内容仍然要那么宽），只会让面板在窄屏上被裁。
@@ -104,8 +118,9 @@ PANEL_MIN_W = 470
 # 「赛季」年份下拉的宽度：4 位数 + 内边距 + 右侧 chevron。
 # ⚠️ 78 是**截断**过的宽度（实测内容区只剩 36px，装 "2026" 的 37px 刚好差 1px，
 #    用户 2026-11-27 截图「2026 要显示完全啊」）。按实测重算：
-#    文字 37 + 左 padding 12 + 右 padding 10 + chevron 24 + 边框 2 = 85 → 取 92 留余量。
-SEASON_SPIN_W = 92
+#    文字 37 + 左 padding 12 + 右 padding 10 + chevron 24 + 边框 2 = 85 → 取 88 留 3px
+#    （2026-11-28 用户「五个框太大」，从 92 收到 88，仍装得下 "2026"）。
+SEASON_SPIN_W = 88
 # 赛季下拉的年份候选范围（用户 2026-11-27：「这个赛季从2026开始，到2030就可以了」）。
 # ⛔ 曾经是 2000~2100（101 项，弹层要滚很久）；现在只覆盖车队在用的年份区间。
 #    老档案里若存着范围外的年份（如 E74-2019），_sync_vehicle_rows_impl 会按
@@ -1296,12 +1311,17 @@ class SettingsDialog(QDialog):
                 # 被拉满字段列，把两个框顶到两端（QA 真机截图实证过）。
                 _custom_label.setSizePolicy(QSizePolicy.Policy.Fixed,
                                             QSizePolicy.Policy.Preferred)
+                # 2026-11-28「就一排分为两个部分，两个部分中间间距合适，
+                # 占满一排」：中间放一个 stretch，与末尾那个对半分余量。
+                # 左半 = 电压框，右半 = 「温度采集数据行数」+ 温度框。
+                _rh_layout.addStretch(1)
                 _rh_layout.addWidget(_custom_label)
                 _rh_layout.addWidget(spin)
             self._custom_widgets[row_key] = spin
             self._custom_rows[row_key] = (_custom_label, spin)
             _rh_count += 1
-        # 余量归到末尾（所有成员 addWidget 之后再加 stretch），控件紧挨在左。
+        # 末尾再留一个 stretch，与上面那枚中间的**对半分余量**：两组各自
+        # 贴着自己的一侧，中间与右端间距相等（2026-11-28 用户口径）。
         self._rows_hint_row: QWidget | None = None
         if _rh_count and _rh_label is not None:
             _rh_layout.addStretch(1)
@@ -1317,14 +1337,15 @@ class SettingsDialog(QDialog):
         self._section_header(form, "个性化")
 
         self.cmb_theme = ChevronComboBox()
-        self.cmb_theme.setFixedWidth(COMBO_W)
+        self.cmb_theme.setFixedWidth(APPEARANCE_COMBO_W)
         for label, value in THEME_MODES:
             self.cmb_theme.addItem(label, value)
         index = self.cmb_theme.findData(theme_mode)
         self.cmb_theme.setCurrentIndex(index if index >= 0 else 0)
         # 2026-11-27 二轮用户「这些都可以把两行弄在一行」：「主题 + 界面材质」并成
         # **一行** —— 行标签「主题」+ 主题框，紧跟小字「界面材质」+ 材质框。
-        # 两框都保持 setFixedWidth(COMBO_W)。行只 addRow 一次（见下方材质那段）。
+        # 两框都保持 setFixedWidth(APPEARANCE_COMBO_W)（120，2026-11-28 收窄）。
+        # 行只 addRow 一次（见下方材质那段）。
         _theme_row_holder = QWidget()
         _theme_row = QHBoxLayout(_theme_row_holder)
         _theme_row.setContentsMargins(0, 0, 0, 0)
@@ -1354,7 +1375,7 @@ class SettingsDialog(QDialog):
             self.cmb_material.setCurrentIndex(material_index if material_index >= 0 else 0)
             if material_spec.get("tip"):
                 self.cmb_material.setToolTip(material_spec["tip"])
-            self.cmb_material.setFixedWidth(COMBO_W)
+            self.cmb_material.setFixedWidth(APPEARANCE_COMBO_W)
             self.cmb_material.currentIndexChanged.connect(
                 lambda _idx, s=material_spec, c=self.cmb_material:
                 self._on_choice_changed(s, c))
@@ -1362,6 +1383,9 @@ class SettingsDialog(QDialog):
             # 与前面「主题」同一个容器、同一行（不另占一行）。
             material_label.setSizePolicy(QSizePolicy.Policy.Fixed,
                                          QSizePolicy.Policy.Preferred)
+            # 2026-11-28：中间 + 末尾各一个 stretch，余量对半分 ——
+            # 左半 = 主题 + 主题框，右半 = 「界面材质」+ 材质框；占满一排。
+            _theme_row.addStretch(1)
             _theme_row.addWidget(material_label)
             _theme_row.addWidget(self.cmb_material)
             _theme_row.addStretch(1)
@@ -1376,13 +1400,14 @@ class SettingsDialog(QDialog):
         self.slider_glass.setValue(max(0, min(100, int(glass))))
         # 长度口径（用户 2026-11-27 截图：「材质效果的滑动长条可以弄得和动画
         # 帧率的一样长」）：**不再固定 176**，改成与滑杆行同一套 —— 滑杆吃满
-        # 字段列的余量（stretch=1）、数值标签同一档 56px，于是两根滑杆右端
-        # 天然对齐、长度恒等（实测同一面板下都是 328px）。
+        # 字段列的余量（stretch=1）、数值标签同一档 48px（2026-11-28 从 56
+        # 收窄，间距 10→4），于是两根滑杆右端天然对齐、长度恒等
+        # （实测同一面板下都是 328px）。
         # ⚠️ 历史口径留档：2026-11-21 曾要求整行与下拉框同宽 → 收到 176 反而
         #    比 490 窄；2026-11-26 又要求"别跟着下拉框缩"。两次都是**固定值**
         #    在跟别的控件比，本次改成"跟同一列里最宽的滑杆比"，不再出现漂移。
-        _GLASS_LBL_W = 56          # 与 _build_slider_row 的数值标签同宽（对齐右端）
-        _GLASS_GAP = 10
+        _GLASS_LBL_W = _SLIDER_LBL_W  # 与 _build_slider_row 的数值标签同宽（对齐右端）
+        _GLASS_GAP = _SLIDER_GAP
         self.slider_glass.setMinimumWidth(160)
         self.slider_glass.setToolTip(
             "拖动即可实时调整界面材质的效果强弱（毛玻璃与液态玻璃共用）")
@@ -1620,7 +1645,7 @@ class SettingsDialog(QDialog):
         # 2026-11-27 三轮：用户「时钟显示年月日和「时间戳显示」并成一排」——
         # 四个开关同属"时间戳/时钟显示什么"，合成一行（clock_show_date **加在
         # 最后**，保持"年月日在前"的语义）。行标签仍是「时间戳显示」，第 4 个
-        # 开关靠小字「时钟」区分（否则"日/时钟"两个开关看着分不清）。
+        # 开关靠小字「时钟带日期」区分（否则"日/时钟"两个开关看着分不清）。
         # ⚠️ _CUSTOM_GROUPS 里 clock_show_date 的 key **不删**：ordered_keys
         #    与 _caption_before 兜底都按它算；合并后它走 else 分支塞进已有容器，
         #    自然不再占一行。⚠️ 它必须排在 stamp_show_year 之后（见组内注释）。
@@ -1638,10 +1663,10 @@ class SettingsDialog(QDialog):
         # 两个开关并成一排。⚠️ startup_maximized 是「启动与窗口」组的**第一个
         # rendered key**（_CUSTOM_GROUPS 里它排第一）—— 合并后组标题
         # （_caption_before 兜底 + _section_header）仍挂在它前面，位置不变。
-        # 第二枚开关的小字取「时保留任务栏」：连起来读作「启动时最大化 [开]
-        # 时保留任务栏 [开]」，语义连贯。实测（devtools/_probe_merge_rows.py，
-        # offscreen）合并行 186px，更短的「保留任务栏」只有 172px —— 两者都
-        # 远低于 380px 阈值，所以取语义更连贯的长版；真机若溢出再换短版。
+        # 第二枚开关的小字取**完整**的「最大化时保留任务栏」（2026-11-28 用户
+        # 「这几个字显示完全」：之前削成「时保留任务栏」看着像被裁剪 —— 其实
+        # 注册表 label 本来就是全名）。它已进 _MERGE_PLAIN_NAMES，走 12.5pt
+        # 的 _merge_caption 与行标签同款，不会"一半粗一半细"。
         "startup_maximized": ("启动时最大化",
                               ("startup_maximized", "maximize_keep_taskbar")),
         # ⚠️ 下面两组**不在** _build_custom_section 里拼行：成员要么不是注册表 key
@@ -1656,25 +1681,35 @@ class SettingsDialog(QDialog):
     # 字体必须与行标签 _label 一致（12.5pt 常规），不能用 _inline_caption 的
     # 10.5pt+groupCaption 粗体。用户 2026-11-27 五张截图点名。
     _MERGE_PLAIN_NAMES: frozenset[str] = frozenset({
-        "行数（最大化）", "总电压来源", "时保留任务栏",
+        "行数（最大化）", "总电压来源", "最大化时保留任务栏",
+    })
+    # 2026-11-28「就一排分为两个部分，两个部分中间间距合适，占满一排」：
+    # 这些合并行在**成员中点**再插一个 stretch，与末尾那个对半分余量 ——
+    # 两成员组变成左右两半，四成员组（时间戳）按 2+2 分。
+    # ⛔ 电压/温度范围（中间是 "~"）不在其中，它们本来就该紧凑；
+    #    主题/材质、电压/温度行数两行提前生成，各自在生成处插了中间 stretch。
+    _SPLIT_MERGE_OWNERS: frozenset[str] = frozenset({
+        "stamp_show_year", "pause_snap_lines", "soc_source", "startup_maximized",
     })
 
-    # 合并行里各控件前面的小字：四个开关要「年 / 月 / 日 / 时钟」；两个范围只在
+    # 合并行里各控件前面的小字：四个开关要「年 / 月 / 日 / 时钟带日期」；两个范围只在
     # 第二个框前放「~」；SOC 那两只只在第二个框前放「总电压来源」；最大化那一行
-    # 第二只开关前放「时保留任务栏」。没登记的成员用原来的行标签做 _custom_rows
+    # 第二只开关前放「最大化时保留任务栏」。没登记的成员用原来的行标签做 _custom_rows
     # 的书签（不上屏）。
     _MERGE_PREFIXES: dict[str, str] = {
         "stamp_show_year": "年",
         "stamp_show_month": "月",
         "stamp_show_day": "日",
-        # 行标签是「时间戳显示」，四个成员只靠字形区分会很挤 —— 加「时钟」
-        # 明示这一枚是时钟的日期，而不是时间戳的"日"。
-        "clock_show_date": "时钟",
+        # 行标签是「时间戳显示」，四个成员只靠字形区分会很挤 —— 加「时钟带日期」
+        # 明示这一枚控制的是右上角实时时钟是否带日期（2026-11-28 用户「时钟是
+        # 什么意思啊」：原先只写「时钟」，和数据时间戳的"日"混淆了）。
+        "clock_show_date": "时钟带日期",
         "volt_limit_high": "~",
         "temp_limit_high": "~",
         "pause_snap_lines_max": "行数（最大化）",
-        # 与行标签连读：「启动时最大化 [开] 时保留任务栏 [开]」。
-        "maximize_keep_taskbar": "时保留任务栏",
+        # 2026-11-28 补全为完整设置名（注册表 label 本来就是「最大化时保留
+        # 任务栏」，原先削成「时保留任务栏」看着像被裁剪）。
+        "maximize_keep_taskbar": "最大化时保留任务栏",
         "volt_source": "总电压来源",
     }
 
@@ -1832,7 +1867,12 @@ class SettingsDialog(QDialog):
         # 车号居中（用户 2026-10-23）：显示与输入都居中，和旁边两个框一致
         self.cmb_vehicle_number.lineEdit().setAlignment(Qt.AlignmentFlag.AlignHCenter)
         # ⛔ 不设这条，sizeHint 会按最宽条目（「（未选择）」）算，把整行顶宽、
-        #    右侧「＋」被裁。按"最短 4 个字"算，宽度由 stretch 吃剩余空间。
+        #    右侧「＋」被裁。按"最短 4 个字"算，宽度由剩余空间决定。
+        # ⚠️ 2026-11-28 实测：宽度硬下限来自 QComboBox 继承的 minimumSizeHint
+        #    （裸控件 91px，叠全局 QSS padding 后 100px），与 minimumContentsLength
+        #    无关。曾把 4 收到 3，车号框只从 102 缩到 100（"改了等于没改"），
+        #    恢复 4 让 sizeHint 与 minHint 一致、避免布局抖动。要真缩只能覆写
+        #    minimumSizeHint，但那是 ChevronComboBox 全局类、波及全项目，本次不做。
         self.cmb_vehicle_number.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.cmb_vehicle_number.setMinimumContentsLength(4)
@@ -2964,6 +3004,9 @@ class SettingsDialog(QDialog):
         _merge_owner = {k: first for first, (_text, _members)
                         in self._MERGE_GROUPS.items() for k in _members}
         _merge_layouts: dict[str, QHBoxLayout] = {}
+        # 成员计数（只服务中间 stretch 的插入点）：按处理顺序数，不依赖
+        # 注册表键顺序；到 len(members)//2 那一枚后面插一次。
+        _merge_seen: dict[str, int] = {}
 
         # ⚠️ 这两张表在「主题」一节之前就建好了（见 _build_theme_section 上方）：
         #    「界面材质」会先登记进去，这里**不能重新赋值**，否则会被冲掉。
@@ -3042,8 +3085,12 @@ class SettingsDialog(QDialog):
                     combo.setToolTip(spec["tip"])
                 if spec["key"] in ("soc_source", "volt_source"):
                     # 「本地 / 主控」两字短选项专用窄框（用户 2026-11-27 点名
-                    # 「框用不到那么大的就把框长度缩小」）；其它下拉仍用 COMBO_W。
+                    # 「框用不到那么大的就把框长度缩小」）；2026-11-28 再收到 86。
                     combo.setFixedWidth(SHORT_CHOICE_W)
+                elif spec["key"] == "history_interval":
+                    # 历史采样间隔（用户 2026-11-28「五个框太大」）：最长项
+                    # 「300 秒」实测 43px，内容区需 91px，取 100。
+                    combo.setFixedWidth(HISTORY_INTERVAL_W)
                 else:
                     combo.setFixedWidth(COMBO_W)
                 combo.currentIndexChanged.connect(
@@ -3094,9 +3141,9 @@ class SettingsDialog(QDialog):
                 if _prefix is not None:
                     # ⛔ 分两类，别一律用 _inline_caption（用户 2026-11-27
                     # 五张截图点名"字体要和前面的保持一致"）：
-                    #   · 辅助标注（"年"/"月"/"日"/"时钟"/"~"）—— 小字 10.5pt
+                    #   · 辅助标注（"年"/"月"/"日"/"时钟带日期"/"~"）—— 小字 10.5pt
                     #   · 完整设置名（"行数（最大化）"/"总电压来源"/
-                    #     "时保留任务栏"）—— 与行标签同款 12.5pt 常规
+                    #     "最大化时保留任务栏"）—— 与行标签同款 12.5pt 常规
                     # 不改 _inline_caption 本身：车辆区「赛季：」等还靠它。
                     if _prefix in self._MERGE_PLAIN_NAMES:
                         _small = self._merge_caption(_prefix)
@@ -3115,15 +3162,24 @@ class SettingsDialog(QDialog):
                 _h.addWidget(field)
                 # 每个成员都登记：值可以换成组内的那枚小标签，但不能缺 key。
                 self._custom_rows[spec["key"]] = (_small, field)
+                if _owner in self._SPLIT_MERGE_OWNERS:
+                    _n = len(self._MERGE_GROUPS[_owner][1])
+                    _seen = _merge_seen.get(_owner, 0) + 1
+                    _merge_seen[_owner] = _seen
+                    if _seen == _n // 2:
+                        # 中点：与末尾 stretch 对半分余量，左右两半占满一排。
+                        # 四成员组（年/月/日/时钟带日期）按 2+2 分组。
+                        _h.addStretch(1)
             else:
                 form.addRow(row_label, field)
                 self._custom_rows[spec["key"]] = (row_label, field)
             if preview is not None:
                 # 预览行整行跨两列，紧贴在它那根滑杆下面
                 form.addRow(preview)
-        # 合并行的余量统一归到末尾：**所有成员 addWidget 之后**才加 stretch，
-        # 否则后几个成员会被推到它右边。这样控件都按 sizeHint 紧挨在左，
-        # 「年 [开关] 月 [开关] 日 [开关]」「2500 mV ~ 4500 mV」不再被拉开。
+        # 末尾 stretch：对需要"左右两半"的行（见 _SPLIT_MERGE_OWNERS），上面
+        # 成员循环里已在中点插过一枚，这里这枚与它对半分余量；其余行（电压/
+        # 温度范围）仍只有这一枚，控件按 sizeHint 紧挨在左。
+        # ⛔ 必须在所有成员 addWidget 之后再加，否则后几个成员会被推到它右边。
         for _h in _merge_layouts.values():
             _h.addStretch(1)
 
@@ -3166,7 +3222,7 @@ class SettingsDialog(QDialog):
         # ⛔ setFixedWidth：滑杆是 stretch=1，标签宽一点滑杆就短一截。标签宽度
         #    若跟着文字走（"120" 与 "100%" 不等宽），「材质效果」那根滑杆就永远
         #    跟本行对不齐 —— 用户 2026-11-27 要的是"一样长"。
-        value_label.setFixedWidth(56)
+        value_label.setFixedWidth(_SLIDER_LBL_W)
         value_label.setAlignment(Qt.AlignmentFlag.AlignRight
                                  | Qt.AlignmentFlag.AlignVCenter)
         self._refresh_slider_label(spec, slider.value(), value_label)
@@ -3174,7 +3230,7 @@ class SettingsDialog(QDialog):
             lambda value, s=spec, lab=value_label:
             self._on_slider_changed(s, value, lab))
         slider_row = QHBoxLayout()
-        slider_row.setSpacing(10)
+        slider_row.setSpacing(_SLIDER_GAP)
         slider_row.addWidget(slider, 1)
         slider_row.addWidget(value_label)
         # 「复原」：一键回到注册表里的默认值。setValue 会触发

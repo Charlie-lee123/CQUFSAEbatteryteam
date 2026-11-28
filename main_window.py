@@ -2524,6 +2524,10 @@ class MainWindow(QMainWindow):
         self.cmb_encoding.currentTextChanged.connect(self._on_encoding_changed)
         # 标签 + 下拉框绑成一行：设置里要隐藏"编码"时得整行一起藏
         self.encoding_box = LabeledField("编码", self.cmb_encoding)
+        # 与同一排的「显示时间戳」「HEX 显示」视觉一致：那两枚是 Switch 自绘
+        # 11.0pt / 400 / ink；LabeledField 默认 10.5pt + QSS 的 500/ink_2 明显更细更淡。
+        self.encoding_box.label.setFont(ui_font(11.0))
+        self.encoding_box.label.setObjectName("rxOptLabel")
         opts.addWidget(self.chk_timestamp)
         opts.addWidget(self.chk_hex_view)
         opts.addWidget(self.encoding_box)

@@ -168,8 +168,8 @@ def main() -> int:
         print("[probe] ✔ 两条独立行标签都已并走（且基线里确实存在）")
 
         # ---- 断言 5：小字与登记表 ----
-        assert b._MERGE_PREFIXES["clock_show_date"] == "时钟"
-        assert b._custom_rows["clock_show_date"][0].text() == "时钟"
+        assert b._MERGE_PREFIXES["clock_show_date"] == "时钟带日期"
+        assert b._custom_rows["clock_show_date"][0].text() == "时钟带日期"
         assert b._custom_rows["maximize_keep_taskbar"][0].text() == \
             b._MERGE_PREFIXES["maximize_keep_taskbar"]
         for key in ("clock_show_date", "maximize_keep_taskbar"):
@@ -179,10 +179,14 @@ def main() -> int:
 
         # ---- 小字措辞取舍：按实测宽度二选一 ----
         _sw = b._custom_widgets["startup_maximized"].sizeHint().width()
-        _fm = QFontMetrics(ui_font(10.5))
+        # 2026-11-28：完整设置名「最大化时保留任务栏」进了 _MERGE_PLAIN_NAMES，
+        # 走 12.5pt 的 _merge_caption；另两个候选仍是 10.5pt 的 _inline_caption。
+        _fm_plain = QFontMetrics(ui_font(12.5))
+        _fm_small = QFontMetrics(ui_font(10.5))
         _cands = {}
-        for cand in ("时保留任务栏", "保留任务栏"):
-            lw = _fm.horizontalAdvance(cand) + 2        # +2 = _inline_caption 的余量
+        for cand in ("最大化时保留任务栏", "时保留任务栏", "保留任务栏"):
+            _fm = _fm_plain if cand in b._MERGE_PLAIN_NAMES else _fm_small
+            lw = _fm.horizontalAdvance(cand) + 2        # +2 = caption 的余量
             _cands[cand] = _sw * 2 + 20 + lw            # 开关+10+小字+10+开关
             print(f"[probe] 预估合并行宽（小字「{cand}」）= {_cands[cand]}")
         assert now["w_start"] == _cands[b._MERGE_PREFIXES["maximize_keep_taskbar"]], (
