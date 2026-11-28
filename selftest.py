@@ -4067,20 +4067,38 @@ def check_customization(app: QApplication) -> None:
                 assert _g_right == _f_right, \
                     (f"两根滑杆右端没对齐：材质 {_g_right} vs 帧率 {_f_right}")
             # 最长条目必须能完整显示（框宽缩了但不能把字截了）。
+            # ⛔ 2026-11-29 起必须**切到最长条目那一项**再量，不能拿当前选中项：
+            #    居中实例的 padding-left 是按**当前文字**算的（短词居中 → 左
+            #    padding 大 → 内容区窄），而最长条目被选中时左 padding 自动
+            #    变小、内容区变宽。拿"当前是『深色』"的 53px 去比"最长条目
+            #    68px"必然假挂 —— 它量的根本不是同一个状态。
+            #    这里显式切过去、量完切回来，验的是"用户真的选到最长那条时
+            #    会不会被截"（这才是这条断言的本意）。
             from PySide6.QtWidgets import QStyle, QStyleOptionComboBox
             for name, w in appear:
+                fmm = w.fontMetrics()
+                wide, wide_idx = 0, -1
+                for _i in range(w.count()):
+                    _adv = fmm.horizontalAdvance(w.itemText(_i))
+                    if _adv > wide:
+                        wide, wide_idx = _adv, _i
+                _orig_idx = w.currentIndex()
+                if wide_idx >= 0 and wide_idx != _orig_idx:
+                    w.setCurrentIndex(wide_idx)
+                    app.processEvents()
                 opt = QStyleOptionComboBox()
                 opt.initFrom(w)
                 opt.currentText = w.currentText()
                 cr = w.style().subControlRect(
                     QStyle.ComplexControl.CC_ComboBox, opt,
                     QStyle.SubControl.SC_ComboBoxEditField, w)
-                fmm = w.fontMetrics()
-                wide = max((fmm.horizontalAdvance(w.itemText(i))
-                            for i in range(w.count())), default=0)
-                assert wide <= cr.width(), \
+                _cr_w = cr.width()
+                if _orig_idx >= 0 and wide_idx != _orig_idx:
+                    w.setCurrentIndex(_orig_idx)
+                    app.processEvents()
+                assert wide <= _cr_w, \
                     (f"{name}下拉框的内容区装不下最长的条目："
-                     f"需要 {wide}px，只有 {cr.width()}px")
+                     f"需要 {wide}px，只有 {_cr_w}px")
 
             # 6a-1b) SOC 来源选项（v3.0 用户定案：「本地 / 主控」）
             _soc_opts = [lab for spec in
@@ -4088,6 +4106,51 @@ def check_customization(app: QApplication) -> None:
                          if spec["key"] == "soc_source"
                          for lab, _v in spec["options"]]
             assert _soc_opts == ["本地", "主控"], f"SOC 来源文案：{_soc_opts}"
+
+            # 6a-1c2) 设置面板**所有值框**的文字必须水平居中
+            # （用户 2026-11-29 截图「把这种数据都放正中心」）。
+            # 改之前实测 20 个值框里只有「赛季」(+0.5) 与「模组数」(-0.5) 是
+            # 真居中 —— 恰是逐个手写过 setCenterText/setAlignment 的两个；
+            # 「开屏动画」偏 -31px、「温度下限」-21.5px、「主题」-19px、
+            # 用户截图的「本地」-4px。统一由 _center_all_values 处理。
+            # ⚠️ 判据取「墨迹中心 ↔ 去箭头后的内容区中线」，容差 2.5px：
+            #    数字框的整数墨迹恒有 -1px 左右的不对称（字形左右 side bearing
+            #    不同，纯字体度量无法再优化），真实上限就是 ~1.5。
+            if sys.platform == "win32" and \
+                    os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+                from ui_controls import ChevronComboBox as _CBc
+                from ui_controls import ChevronSpinBox as _SBc
+                _center_boxes = []
+                for _k, _w in dialog._custom_widgets.items():
+                    if isinstance(_w, (_CBc, _SBc)):
+                        _center_boxes.append((_k, _w))
+                for _attr in ("spin_vehicle_season", "cmb_vehicle_number",
+                              "cmb_theme", "cmb_material", "cmb_splash",
+                              "spin_vehicle_modules"):
+                    _w = getattr(dialog, _attr, None)
+                    if _w is not None:
+                        _center_boxes.append((_attr, _w))
+                _bad = []
+                for _nm, _w in _center_boxes:
+                    if getattr(_w, "_two_line", False):
+                        continue
+                    if hasattr(_w, "_place_edit"):
+                        _w._place_edit()
+                    app.processEvents()
+                    _c = _measure_ink_center(_w)
+                    if _c is None:
+                        continue
+                    # ⛔ 居中域按**实际有没有箭头**算，不能一律减 ARROW_W：
+                    #    「模组数」set_arrows_visible(False) 把箭头隐藏了，
+                    #    _place_edit 里的 inset 是 0，文字在整个框宽里居中。
+                    #    这里若还减 22 就会把 35.5 判成"应在 25"，假挂。
+                    _aw = _w.ARROW_W if getattr(_w, "_arrows", True) else 0
+                    _target = (_w.width() - _aw) / 2.0
+                    if abs(_c - _target) > 2.5:
+                        _bad.append((_nm, round(_c, 1), round(_target, 1)))
+                assert not _bad, \
+                    ("设置面板有值框的文字没水平居中"
+                     f"（名字, 墨迹中心, 应为）：{_bad}")
 
             # 6a-1d) 2026-11-27「这些都归纳为个性化」：主题 / 界面材质 / 材质效果 /
             # 开屏动画 / 动画文件 / 动画帧率 归到同一个「个性化」分组。标题走

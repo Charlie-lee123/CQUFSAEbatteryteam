@@ -1505,6 +1505,14 @@ class SettingsDialog(QDialog):
         # 「MCP Service」：把 MCP 服务交给 Agent 的入口（2.1 新增，2.2 起这么叫）
         self._build_mcp_section(form)
 
+        # 所有值框的文字**水平居中**（用户 2026-11-29 截图「把这种数据都放正中心」）。
+        # 放在这里而不是逐个控件调用：本节所有值框都该是同一个观感，逐处手写
+        # 一定会漏（改之前实测：面板里 20 个值框只有「赛季」+0.5 / 「模组数」
+        # -0.5 是真居中，其余全贴左，最狠的「开屏动画」偏 -31px）。
+        # ⛔ 只对**设置面板**生效：主窗口的发送间隔（"1000 ms"）、编码框、
+        #    串口选择（两行显示）都靠各自的原生对齐，不在这里。
+        self._center_all_values()
+
         body_layout.addStretch(1)
 
         # 版本号：面板最底部**居中的一行小灰字**，右边跟「检查更新」按钮。
@@ -3748,6 +3756,54 @@ class SettingsDialog(QDialog):
         self.btn_history_dir.setToolTip(f"接收历史目录：{chosen}")
         self._refresh_history_labels()
         app_log.info(f"接收历史目录已切换到：{chosen}")
+
+    # --------------------------------------------------- 值框文字水平居中
+
+    def _center_all_values(self) -> None:
+        """把本面板**所有值框**的文字摆到水平正中（用户 2026-11-29「把这种数据都放正中心」）。
+
+        改动理由（真机实测，探针 devtools/_probe_center_h.py）：改之前 20 个值框
+        里只有「赛季」(+0.5) 与「模组数」(-0.5) 是真居中 —— 它们恰好是**逐个
+        手写**过 ``setCenterText`` / ``setAlignment`` 的两个；其余全贴左，
+        偏差最大的是「开屏动画」-31px、「温度下限」-21.5px、「主题」-19px，
+        用户截图里的「本地」（SOC/总压来源）是 -4px。
+
+        为什么不是给每个控件加一行调用：本节值框本就该是同一观感，逐处手写
+        必漏（这次漏了 18 个）。统一在这里扫一遍，新加的值框自动跟着居中。
+
+        ⛔ 三类各有各的实现路径，别合并：
+          · ``ChevronComboBox``（不可编辑）—— 文字由 QStyleSheetStyle 画，
+            QSS 的 ``text-align`` 在 Qt 6.12+Fusion 下完全无效，只能算一条
+            ``padding-left``（见 ui_controls._fit_text_vertical）；
+          · ``ChevronSpinBox`` —— 文字在内部 QLineEdit，吃原生 setAlignment；
+          · ``countEdit``（电芯个数/温度采集个数）—— 本来就是居中的
+            （见 _build_module_row），重复设不会出错但没必要。
+        """
+        from ui_controls import ChevronComboBox as _CB
+        from ui_controls import ChevronSpinBox as _SB
+
+        seen: set[int] = set()
+
+        def apply(widget) -> None:
+            if widget is None or id(widget) in seen:
+                return
+            seen.add(id(widget))
+            if isinstance(widget, (_CB, _SB)) and hasattr(widget, "setCenterText"):
+                # ⚠️ 两行显示的串口框不在本类里（那是主窗口的），这里不用担心；
+                #    真要出现，_two_line 下也不该居中 —— 多行左对齐才读得下去。
+                if getattr(widget, "_two_line", False):
+                    return
+                widget.setCenterText(True)
+
+        # 1) 注册表生成的定制项（soc_source / volt_source / history_interval /
+        #    pause_snap_lines / *limit_* ... 全在这一张表里）
+        for widget in self._custom_widgets.values():
+            apply(widget)
+        # 2) 车辆区 / 外观区 / 开屏动画 等手写的实例（它们没进 _custom_widgets）
+        for attr in ("spin_vehicle_season", "cmb_vehicle_number",
+                     "cmb_theme", "cmb_material", "cmb_splash",
+                     "spin_vehicle_modules"):
+            apply(getattr(self, attr, None))
 
     # -------------------------------------------------------- MCP Service
 

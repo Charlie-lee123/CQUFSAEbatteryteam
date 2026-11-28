@@ -1472,6 +1472,17 @@ class ChevronComboBox(QComboBox):
         if offset is not None:
             y = round(self.height() / 2.0 - offset)
             y = max(0, min(self.height() - edit.height(), y))
+        # 居中态：编辑框必须**铺满内容区**（左右各让到边界）。
+        # ⛔ 左对齐时编辑框只铺到 EDIT_TARGET_X 起、右端按原生尺寸收在半途
+        #    （实测车号框：edit x=7 w=62，内容域是 0..80）—— 在这种"半截"
+        #    矩形里 AlignCenter，中心落在 38 而不是 40，看着还偏 2px
+        #    （用户 2026-11-29 的「正中心」就是要求这条）。所以居中时把
+        #    编辑框撑到 0..width-ARROW_W，让它自己的居中对齐与框的中线重合。
+        if self._center_text:
+            want = QRect(0, y, max(1, self.width() - self.ARROW_W), edit.height())
+            if edit.geometry() != want:
+                edit.setGeometry(want)
+            return
         if edit.x() != x or edit.y() != y:
             edit.move(x, y)
 
@@ -1978,10 +1989,12 @@ class ChevronSpinBox(QSpinBox):
     # ⚠️ 上下必须是 0：竖直位置由 _place_edit 按**实测墨迹**摆，再叠一层
     # top textMargin 就是双重修正（早先 top=4 实测偏低 5px，就是用户报的
     # "输入框内文字与上下边框间距不一致"）。
-    # 左右改为 6/4（2026-11-28）：原先 10/6 差 4px，用户点名"文字左右空格
-    # 间距不相同"；6/4 只差 2px，更均匀，且给窄基准腾出 6px（72→66）。
+    # 左右 6/6（2026-11-29）：先前 6/4 是为了"左右空格别差太多"（用户点名
+    # "文字左右空格间距不相同"），但真居中之后**必须**对称 —— 不对称的
+    # textMargin 会让 AlignHCenter 的中心整体偏 (左-右)/2，文字看着还是歪的。
+    # 对称后窄基准的宽度需求 = advance + ARROW_W 22 + 6 + 6 = 52 ≤ 56，仍宽松。
     # QSpinBox 的 padding 对行内编辑框不生效、只能靠 textMargin 补。
-    TEXT_MARGIN = (6, 0, 4, 0)
+    TEXT_MARGIN = (6, 0, 6, 0)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1989,6 +2002,11 @@ class ChevronSpinBox(QSpinBox):
         # 「上下调节按钮」要不要画（用户 2026-10-23：赛季/模组数这类
         # "只该手动输入"的框不要箭头 —— 挂在 paintEvent 上，别用 QSS）。
         self._arrows = True
+        # 文字水平居中（用户 2026-11-29「把这种数据都放正中心」）。
+        # ⛔ 默认 **False**：QSpinBox 原生是左对齐，主窗口「发送间隔」这类
+        #    带单位的长文本仍按左对齐更易读。设置面板的值框逐个显式开启
+        #    （见 ui_settings 里的 setCenterText 调用）。
+        self._center_text = False
         self._edit = self.findChild(QLineEdit)
         if self._edit is not None:
             self._edit.setTextMargins(*self.TEXT_MARGIN)
@@ -2014,10 +2032,36 @@ class ChevronSpinBox(QSpinBox):
             #    对整个框来说就是左偏 11px（用户 2026-10-23 截图）。
             #    横向由 _place_edit 接管（见下）；边距也改成对称，AlignHCenter
             #    才是真居中。
+            # ⚠️ 2026-11-29 起左右统一用 TEXT_MARGIN（6/6 本来已对称），
+            #    这里不再改写 8/8 —— 两套边距并存只会让居中的中心差 2px。
             if self._edit is not None:
-                self._edit.setTextMargins(8, 0, 8, 0)
+                self._edit.setTextMargins(*self.TEXT_MARGIN)
             self._place_edit()
             self.update()
+
+    def setCenterText(self, enabled: bool = True) -> None:
+        """只把**本实例**的数字水平居中（用户 2026-11-29「把这种数据都放正中心」）。
+
+        ⛔ 与 ``ChevronComboBox.setCenterText`` 是两条不同的实现路径，别混：
+           · 下拉框（不可编辑）的文字由 QStyleSheetStyle 画，QSS 的
+             ``text-align`` 在 Qt 6.12 + Fusion 下完全无效 —— 只能算一条
+             ``padding-left`` 把内容区推过去（见 _fit_text_vertical）；
+           · 数字框的文字在**内部 QLineEdit** 里，QSS 的 padding 对它也不
+             生效，但它自己吃 ``setAlignment`` —— 直接 AlignHCenter 即可，
+             由 _place_edit 先把编辑框摆成"让开箭头区"的矩形，居中就在
+             那个矩形里算，天然对齐。
+        ⚠️ 居中域是 ``width - ARROW_W``（有箭头）或整个宽度（无箭头），
+           由 _place_edit 的 ``inset`` 决定；arrow 开关变化后会自动重摆。
+        """
+        self._center_text = bool(enabled)
+        # ⛔ 用 **QAbstractSpinBox 原生**的 setAlignment（它会存一份、并在
+        #    内部 QLineEdit 上生效），不要只对 self._edit 设：Qt 在布局/换字体
+        #    时会用自己保存的那份重新 apply，只改内部编辑框会被悄悄覆盖回去。
+        self.setAlignment(
+            Qt.AlignmentFlag.AlignCenter if self._center_text
+            else Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._place_edit()
+        self.update()
 
     def wheelEvent(self, event) -> None:
         """滚轮**不改数字**（用户点名："禁止通过鼠标滚轮增减输入框内的数字，
@@ -2074,12 +2118,23 @@ class ChevronSpinBox(QSpinBox):
             want_y = max(0, min(self.height() - self._edit.height(), want_y))
             # 箭头占右侧 ARROW_W：有箭头时编辑框右端让开，否则 suffix（如 " mV"）
             # 会被画在箭头下面截掉（用户 2026-11-01 报 "mV 没显示完全"）。
-            # 无箭头则铺满整框（Qt 给隐藏按钮留的 22px 由对称 textMargins 抵消，
-            # AlignHCenter 才是真居中）。
+            # 无箭头则铺满整框。
+            # ⚠️ 2026-11-29 居中后这条**同时决定居中域**：编辑框铺到哪，居中就
+            #    以哪个矩形为准。所以有箭头时 inseten 必须精确等于 ARROW_W，
+            #    不能"差不多"—— 差 1px 墨迹中心就偏 0.5px。
             inset = self.ARROW_W if self._arrows else 0
             want = QRect(0, want_y, self.width() - inset, self._edit.height())
             if self._edit.geometry() != want:
                 self._edit.setGeometry(want)
+            # 居中标记可能与 setGeometry 的时序错开（setCenterText 在布局前调用
+            # 时编辑框还是 0 宽）：每次摆完再确认一次对齐，成本可忽略。
+            # ⚠️ 走原生 self.alignment()/setAlignment：Qt 在布局周期里可能用
+            #    自己保存的那份覆盖内部编辑框，只读编辑框会误判"没变"。
+            _align = (Qt.AlignmentFlag.AlignCenter if self._center_text
+                      else Qt.AlignmentFlag.AlignLeft
+                      | Qt.AlignmentFlag.AlignVCenter)
+            if self.alignment() != _align:
+                self.setAlignment(_align)
         finally:
             self._placing_edit = False
 
