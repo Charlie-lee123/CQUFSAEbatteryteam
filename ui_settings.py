@@ -275,6 +275,10 @@ class _ButtonGrid(QWidget):
     MIN_COLUMNS = 2
     # 列数上限（= 原来的固定排布）
     MAX_COLUMNS = BUTTON_COLUMNS
+    # 贴右缘后，列宽 = 文字自然宽 + GAP + 轨道宽 —— 此时文字右缘会**正好**
+    # 顶到轨道，看着像粘在一起。给每列补这一点余量，让文字与轨道之间留出
+    # 呼吸（实测 75/75 的「显示时间戳」是最紧的一枚）。
+    COLUMN_SLACK = 6
 
     def __init__(self, groups: dict[str, list[tuple[str, str]]]) -> None:
         super().__init__()
@@ -310,6 +314,11 @@ class _ButtonGrid(QWidget):
                 # ⛔ sizeHint / paintEvent / hitButton 三处都按 _text_first 现算，
                 #    这里只调开关、不另写几何（见 ui_controls.Switch 的说明）。
                 toggle.set_text_first(True)
+                # 2026-11-29 第六轮续（用户图 2「让按钮对齐」）：轨道贴控件右缘。
+                # ⛔ 之前轨道跟在文字后面 → 同一列里「显示时间戳」轨道在 85、
+                #    「HEX 发送」在 70、「历史」在 40，差 45px，看着就是没对齐。
+                #    贴右缘后同一列（控件同宽）的轨道位置必然一致。
+                toggle.set_track_right(True)
                 self.switches[key] = toggle
         self._relayout(self.MAX_COLUMNS)
         # 初始列数按 MAX_COLUMNS 报高度，等第一次 resizeEvent 拿到真实宽度后再收敛
@@ -320,6 +329,7 @@ class _ButtonGrid(QWidget):
         """按 ``columns`` 列把全部开关（含分组标题）重新排一遍。"""
         columns = max(self.MIN_COLUMNS, min(self.MAX_COLUMNS, columns))
         if columns == self._columns:
+            self._apply_column_stretch(columns)
             return
         self._columns = columns
         grid = self._grid
@@ -334,7 +344,25 @@ class _ButtonGrid(QWidget):
                 grid.addWidget(self.switches[key],
                                row + index // columns, index % columns)
             row += (len(items) + columns - 1) // columns
-        grid.setColumnStretch(columns, 1)    # 开关都靠左，右边留白
+        # 余量**均分给各列**（而不是全丢给末尾空列）。
+        # 2026-11-29 第六轮续：轨道贴右缘后，列宽 = 文字宽 + GAP + 轨道宽时
+        # 文字右缘正好顶到轨道（实测 7 枚开关余量 0，看着粘在一起）。
+        # 让每列都分到 stretch → 每列都比最紧的那枚宽出一点 → 文字与轨道之间
+        # 自然出现间距。⛔ 同时保证同一列的控件**同宽**（QGridLayout 按列宽
+        # 拉满），轨道才对齐 —— 这两个目标靠"每列等 stretch"同时满足。
+        for col in range(columns):
+            grid.setColumnStretch(col, 1)
+        grid.setColumnStretch(columns, 0)
+
+    def _apply_column_stretch(self, columns: int) -> None:
+        """把余量均分给 ``columns`` 个列（末尾空列不吃余量）。
+
+        抽成独立方法是为了让"列数没变、只是宽度变了"这条路径也重设 stretch ——
+        ``_relayout`` 在列数相同时会提前返回，光把 stretch 写在它里面会漏掉。
+        """
+        grid = self._grid
+        for col in range(self.MAX_COLUMNS + 1):
+            grid.setColumnStretch(col, 1 if col < columns else 0)
 
     def _fit_columns(self, width: int) -> int:
         """在 ``width`` 宽度内最多能完整排下几列（不裁任何开关）。"""
@@ -349,7 +377,13 @@ class _ButtonGrid(QWidget):
         return best
 
     def _column_demand(self, columns: int) -> int:
-        """``columns`` 列时需要的宽度：每列取最宽开关之和 + 列距。"""
+        """``columns`` 列时需要的宽度：每列取最宽开关之和 + 列距。
+
+        ⚠️ 2026-11-29 第六轮续：开关改成 `set_track_right(True)` 后，控件宽度
+        必须**至少** = 文字自然宽 + GAP + 轨道宽，否则文字会被省略号裁掉
+        （`Switch._display_text` 会 ElideRight）。所以这里用
+        ``minimumSizeHint().width()`` —— 它正好是这个值（见 Switch.sizeHint）。
+        """
         total = 0
         spacing = self._grid.horizontalSpacing()
         groups = list(self._groups.values())
@@ -363,6 +397,8 @@ class _ButtonGrid(QWidget):
                     if toggle is not None:
                         widest = max(widest,
                                      toggle.minimumSizeHint().width())
+            if widest > 0:
+                widest += self.COLUMN_SLACK
             total += widest
         return total + spacing * max(0, columns - 1)
 
@@ -3553,9 +3589,22 @@ class SettingsDialog(QDialog):
         #    2026-11-29 截图 #1 要的「三个均匀铺满整行」）。再补一枚末尾 stretch
         #    就会跟三个子组**一起抢余量**，实测三组只用到 256/334、行尾空 78px
         #    —— "均匀铺满"当场失效（_check/g1_spread2.py 的 tail=True 那两行）。
+        #
+        # 2026-11-29 第六轮续（用户图 1「改的不对啊，得均匀排布啊」）：
+        # 上面那句"余量全归末尾"对**2 成员组**是错的 —— 六个 2 成员组实测都是
+        # 「成员紧挨 + 行尾空 75」：1 枚开关 40、文字 155，整行只用到 255/330。
+        # 用户看到的正是右边那一大块空白。
+        # 正确口径（老口径，2026-11-28「一排分左右两部分」）：
+        #   2 成员组**中点 + 末尾各一枚 stretch**，余量对半分 ——
+        #   实测 [开关][48][文字 开关][37]，两侧留白接近，视觉均衡。
+        #   ⛔ 别改成"只有中点"（= 两端顶死、中间 85px 大缝），用户没要两端对齐。
         for _owner, _h in _merge_layouts.items():
             if len(self._MERGE_GROUPS[_owner][1]) >= 3:
                 continue
+            # 中点 stretch 只给**真有 2 个成员**的组；单成员组（主题那类）本来就
+            # 只有末尾那一枚，多插一枚会让整行中间空出一个大缝。
+            if len(self._MERGE_GROUPS[_owner][1]) >= 2:
+                _h.insertStretch(1, 1)
             _h.addStretch(1)
 
     def _build_slider_row(self, form: QFormLayout, spec: dict) -> QLabel | None:

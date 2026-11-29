@@ -733,6 +733,9 @@ class Switch(QCheckBox):
         # ``set_text_first(True)`` 的实例才翻过来 —— 定制功能区的无文字开关
         # 与「串口开关」等都不受影响。
         self._text_first = False
+        # 轨道是否贴**控件右缘**（见 set_track_right）。默认 False = 老口径：
+        # 轨道紧跟在文字后面，控件多宽都跟它无关。
+        self._track_right = False
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFont(ui_font(11.0))
         # 无障碍：自绘控件没有原生勾选框，读屏软件拿不到任何线索 —— 必须
@@ -771,11 +774,47 @@ class Switch(QCheckBox):
         self.updateGeometry()
         self.update()
 
+    def set_track_right(self, enabled: bool = True) -> None:
+        """让轨道贴住**控件右缘**（只对``_text_first`` 的实例有意义）。
+
+        2026-11-29 第六轮续（用户图 2「让按钮对齐」）：
+        设置面板「界面按钮」区的开关排在一张网格里，同一列的控件被拉成同宽，
+        但轨道仍是 "文字宽 + GAP" 起算 —— 于是同列各行的轨道左缘
+        实测 85 / 70 / 40 参差不齐（差 45px），看着就是"按钮没对齐"。
+
+        开启后 ``_track_rect`` 令 ``track.right() == width()``：
+        列宽一致 → 轨道位置一致 → 任何一行都对齐。
+        ⚠️ 文字仍是左对齐、可用宽度 = ``width − TRACK_W − GAP``；
+           列太窄时文字会被裁，所以调用方必须给足列宽（见 _ButtonGrid）。
+        """
+        enabled = bool(enabled)
+        if enabled == self._track_right:
+            return
+        self._track_right = enabled
+        self.updateGeometry()
+        self.update()
+
     def _text_w(self) -> int:
         """文字区宽度（没有文字就是 0）。"""
         if not self.text():
             return 0
         return QFontMetrics(self.font()).horizontalAdvance(self.text())
+
+    def _display_text(self, avail: float) -> str:
+        """按可用宽度决定实际画什么文字（放不下就用省略号）。
+
+        2026-11-29 第六轮续：``set_track_right`` 之后文字区宽 = 
+        ``控件宽 − 轨道宽 − 间距``，不再等于文字自然宽。列宽给足时原样显示；
+        窄了就省略 —— ⛔ 别让它硬画然后被 painter 裁掉半个字。
+        """
+        text = self.text()
+        if not text:
+            return text
+        if avail >= self._text_w():
+            return text
+        metrics = QFontMetrics(self.font())
+        return metrics.elidedText(text, Qt.TextElideMode.ElideRight,
+                                 max(0, int(avail)))
 
     def sizeHint(self) -> QSize:
         metrics = QFontMetrics(self.font())
@@ -788,7 +827,14 @@ class Switch(QCheckBox):
 
     def _track_rect(self) -> QRectF:
         """胶囊轨道在控件里的位置（与 paintEvent 的绘制几何保持一致）。"""
-        left = float(self._text_w() + self.GAP_PX) if self._text_first else 0.0
+        if self._track_right:
+            # 贴右缘：位置只由控件宽度决定 → 同列（同宽）的开关必然对齐。
+            left = float(self.width()) - self.TRACK_W
+            left = max(0.0, left)
+        elif self._text_first:
+            left = float(self._text_w() + self.GAP_PX)
+        else:
+            left = 0.0
         return QRectF(left, (self.height() - self.TRACK_H) / 2.0,
                       self.TRACK_W, self.TRACK_H)
 
@@ -814,10 +860,13 @@ class Switch(QCheckBox):
             cy = min(max(point.y(), track.top() + radius), track.bottom() - radius)
             return QLineF(point, QPointF(cx, cy)).length() <= radius
         if self.text():
-            # 文字区矩形跟着 `_text_first` 换边（默认在轨道右侧）
+            # 文字区矩形跟着 `_text_first` / `_track_right` 换边
+            # ⛔ 必须与 paintEvent 同一套几何：贴右缘时文字区 = 左缘到轨道左缘；
+            #    否则会出现"看得见（绘制按轨道右缘起算）点不到（命中区算在别处）"。
             if self._text_first:
-                text_rect = QRectF(0.0, 0.0,
-                                   float(self._text_w()), float(self.height()))
+                text_right = track.left() - self.GAP_PX
+                text_rect = QRectF(0.0, 0.0, max(0.0, text_right),
+                                   float(self.height()))
             else:
                 text_rect = QRectF(track.right() + self.GAP_PX, 0.0,
                                    self.width() - track.right() - self.GAP_PX,
@@ -897,7 +946,9 @@ class Switch(QCheckBox):
             painter.setPen(qcolor("ink") if enabled else qcolor("ink_disabled"))
             painter.setFont(self.font())
             if self._text_first:
-                text_rect = QRectF(0.0, 0.0, float(self._text_w()),
+                # 贴右缘时文字区 = 左缘 → 轨道左缘（与 hitButton 同一套几何）
+                text_rect = QRectF(0.0, 0.0,
+                                   max(0.0, track.left() - self.GAP_PX),
                                    float(self.height()))
             else:
                 text_rect = QRectF(track.right() + self.GAP_PX, 0.0,
@@ -905,7 +956,7 @@ class Switch(QCheckBox):
                                    float(self.height()))
             painter.drawText(text_rect,
                              Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                             self.text())
+                             self._display_text(text_rect.width()))
 
 
 # ------------------------------------------------------------------ 滑杆
