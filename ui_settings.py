@@ -1635,6 +1635,18 @@ class SettingsDialog(QDialog):
             # 见 _sync_row_hint_widgets）。
             self._rows_hint_row = _rh_holder
 
+        # 2026-11-29 第九轮（用户截图 #2「这些给放个性化的上面」）：
+        # 「数据判读」「SOC」两节从「个性化」**下面**提前到**上面**。
+        # ⛔ 别用"建完再挪行"实现：QFormLayout 没有安全的行搬移，且组标题是
+        #    独立 addRow 的 SpanningRole 行，搬一半必错位。这里是**再调一次**
+        #    _build_custom_section，只建这两组（phase="early"），真正的 addRow
+        #    按当前表单游标顺序发生 —— 于是它们天然落在下面「个性化」标题之前。
+        # ⚠️ 顺序要求：必须在 _build_vehicle_section 之后（车辆在最上面）、
+        #    「个性化」标题之前；且**必须早于** _build_custom_section(phase=
+        #    "rest")，否则行序反过来。
+        # ⚠️ 三张登记表由这一趟建（_first_pass），后面的 rest 那趟只往里加。
+        self._build_custom_section(form, phase="early")
+
         # 2026-11-27 用户「这些都归纳为个性化」：主题 / 界面材质 / 材质效果 /
         # 开屏动画 / 动画文件 / 动画帧率 六项归到同一个「个性化」分组。
         # 标题必须走 _section_header（横线 + groupCaption），否则自测的
@@ -1765,7 +1777,10 @@ class SettingsDialog(QDialog):
         # "界面观感"；原「动画」组因成员被提前，成了空组，不再插标题。
         # 「定制功能」：BMS 专用配置的统一管理入口。控件**按注册表动态生成**
         # （customization.specs()），以后加定制配置这里一行都不用改。
-        self._build_custom_section(form)
+        # 2026-11-29 第九轮：「数据判读 / SOC」已由上面 phase="early" 那趟提前
+        # 建好（在「个性化」上面），这里建**其余**的组（数据显示 / 启动与窗口 /
+        # 其它）。phase="rest" 不会重新初始化三张登记表。
+        self._build_custom_section(form, phase="rest")
         # 控件全部建好 → 立刻把"显示值"记成基准（见 _snapshot_custom_baseline：
         # 滑杆被量程夹小时，不能让"确定"把夹后的值当成用户改动落盘）。
         self._snapshot_custom_baseline()
@@ -1981,6 +1996,16 @@ class SettingsDialog(QDialog):
         "broken_wire_mv",                      # 断线阈值 400 mV
         "temp_limit_low", "temp_limit_high",   # 温度范围 0~55 ℃
     })
+
+    # 2026-11-29 第九轮（用户截图 #2「这些给放个性化的上面」）：
+    # 这两组要**提前**到「个性化」标题之前生成（车辆 → 显示行数 → 数据判读
+    # → SOC → 个性化 → 数据显示 → 启动与窗口 → 其它），因为它们属于
+    # "读数准不准"的**功能性**设置，而「个性化」全是界面观感 —— 用户先把
+    # 判读调对，再挑皮肤，读起来顺。
+    # ⛔ 实现上不是"建完再挪行"（QFormLayout 没有安全的行搬移），而是
+    #    `_build_custom_section` 分**两趟**调：第一趟 phase="early" 只建这里
+    #    列出的组，第二趟 phase="rest" 建其余。两趟共用同一份分组/合并逻辑。
+    _CUSTOM_EARLY_GROUPS: tuple[str, ...] = ("数据判读", "SOC")
 
     # v3.0 定制功能的分组与组内顺序（用户 2026-11-25：「逻辑关联的挨在一起」）。
     # ⚠️ 只影响**面板里的显示顺序**，注册表 / 存储 / custom_values() 一概不动。
@@ -3367,7 +3392,8 @@ class SettingsDialog(QDialog):
 
     # ------------------------------------------------------------ 定制功能
 
-    def _build_custom_section(self, form: QFormLayout) -> None:
+    def _build_custom_section(self, form: QFormLayout,
+                              phase: str = "all") -> None:
         """「定制功能」一节：控件全部按 customization 的注册表生成。
 
         面板本身不认识任何具体定制项 —— 加配置只要在注册表 register 一行。
@@ -3380,10 +3406,50 @@ class SettingsDialog(QDialog):
         关联的挨在一起」）：注册表序 = 写代码的顺序，不是逻辑顺序。这里按
         ``_CUSTOM_GROUPS`` 的归类**重排 + 插组标题**，让关联项相邻。未登记进
         任何组的 key 落到队尾的「其它」—— 新加配置忘了归组也不会凭空消失。
+
+        2026-11-29 第九轮（用户截图 #2「这些给放个性化的上面」）：本方法改成
+        **可分批调用**，``phase`` 决定这一趟建哪些组 ——
+
+        * ``"early"`` —— 只建 ``_CUSTOM_EARLY_GROUPS``（数据判读 / SOC）。
+          ``_build_ui`` 在「个性化」标题**之前**调它，于是这两节出现在
+          主题/材质/开屏动画**上面**。
+        * ``"rest"`` —— 建其余全部（数据显示 / 启动与窗口 / 其它）。
+          「个性化」之后调。
+        * ``"all"``（默认）—— 两趟合一，等价于老行为（备用，自测/探针直调
+          单方法时不至于只拿到半个面板）。
+
+        ⛔ ``_custom_widgets`` / ``_custom_rows`` / ``_custom_previews`` 三张
+        登记表**只在 early 那趟（或 all）建**，且必须在任何 custom 行之前就位
+        —— early 是整张表里最早的 custom 行，所以初始化点必须留在本方法内、
+        在组循环之前。rest 那趟**绝不能**重新赋值，否则把 early 建好的登记冲掉
+        （会把数据判读/SOC 的控件从 custom_values() 里抹掉 → 按确定写回默认值）。
         """
         specs = customization.specs()
         if not specs:
             return
+
+        # ---- 分批：这一趟建哪些组 ----
+        if phase == "early":
+            _active_groups = tuple(
+                g for g in self._CUSTOM_GROUPS
+                if g[0] in self._CUSTOM_EARLY_GROUPS)
+            _with_rest = False
+        elif phase == "rest":
+            _active_groups = tuple(
+                g for g in self._CUSTOM_GROUPS
+                if g[0] not in self._CUSTOM_EARLY_GROUPS)
+            _with_rest = True
+        else:
+            _active_groups = self._CUSTOM_GROUPS
+            _with_rest = True
+        # 登记表：只有第一趟（early / all）建；rest 必须沿用已有的。
+        _first_pass = phase in ("early", "all")
+        if _first_pass:
+            # ⚠️ _custom_widgets / _custom_rows 在「主题」一节之前就建好了（见
+            #    _build_ui 上方）：「界面材质」与逐车行数会先登记进去，这里
+            #    **不能重新赋值**，否则会被冲掉。
+            # 滑杆型配置的预览标签（"拖动即时看效果"的那种），key -> QLabel
+            self._custom_previews: dict[str, QLabel] = {}
 
         # ---- v3.0 分组重排：组标题 -> 组内 key 的显示顺序 ----
         # ⛔ 组标题**必须紧贴它自己那组的第一行**，所以这里只登记"哪一行之前该
@@ -3396,22 +3462,30 @@ class SettingsDialog(QDialog):
         # 2026-11-27「个性化」：anim_fps 已提前到开屏节之后生成（见 _build_ui），
         # 这里跳过；原「动画」组因此没有 rendered key，不再插标题。
         _prebuilt = ("material", "volt_rows", "temp_rows", "anim_fps")
-        ordered_keys: list[str] = []
+        _ordered_keys: list[str] = []
         _caption_before: dict[str, str] = {}
-        for _group_title, _keys in self._CUSTOM_GROUPS:
+        for _group_title, _keys in _active_groups:
             _rendered = [k for k in _keys if k in _known and k not in _prebuilt]
             if _rendered:
                 _caption_before.setdefault(_rendered[0], _group_title)
-            ordered_keys.extend(_keys)
-        # 没进任何组的 key → 兜底「其它」组
-        _rest = [s["key"] for s in specs if s["key"] not in ordered_keys]
-        _rest_rendered = [k for k in _rest if k not in _prebuilt]
-        if _rest_rendered:
-            _caption_before.setdefault(_rest_rendered[0], "其它")
-        ordered_keys.extend(_rest)
+            _ordered_keys.extend(_keys)
+        # 没进任何组的 key → 兜底「其它」组（只在建全量那一趟做，否则 rest 里
+        # 会重复建一遍；early 那趟也不该建它们 —— 否则「其它」会跑到最上面）。
+        # ⛔⛔ 「未归组」必须按**全量 _CUSTOM_GROUPS** 判，不能按本趟的
+        #    _active_groups：rest 那趟只跑四个组，若拿它算，数据判读/SOC 的 key
+        #    全都"不在本趟清单里"→ 被当成未归组又建一遍（第一批实测踩到：
+        #    「电压范围」在表单里出现两次、volt_limit_low 的控件被第二次覆盖，
+        #    自测报"合并键不在同一行容器里"）。
+        if _with_rest:
+            _all_grouped = {k for _t, _keys in self._CUSTOM_GROUPS for k in _keys}
+            _rest = [s["key"] for s in specs if s["key"] not in _all_grouped]
+            _rest_rendered = [k for k in _rest if k not in _prebuilt]
+            if _rest_rendered:
+                _caption_before.setdefault(_rest_rendered[0], "其它")
+            _ordered_keys.extend(_rest)
         # 只保留注册表里实际存在的 key（防手写清单与注册表漂移），并重排 specs
         _by_key = {s["key"]: s for s in specs}
-        specs = [_by_key[k] for k in ordered_keys if k in _known]
+        specs = [_by_key[k] for k in _ordered_keys if k in _known]
         # 合并组：成员 key -> 首 key。首 key 那次迭代建好水平容器并**只** addRow
         # 一次；后续成员沿用各自 spec 的创建分支建真控件，直接塞进这个容器，
         # 不再各占表单一行。行序与组标题仍由首 key 决定，故标题位置不变。
@@ -3424,11 +3498,12 @@ class SettingsDialog(QDialog):
 
         # ⚠️ 这两张表在「主题」一节之前就建好了（见 _build_theme_section 上方）：
         #    「界面材质」会先登记进去，这里**不能重新赋值**，否则会被冲掉。
-        # 每一行的（左侧行标签, 字段控件）。选车后要整行隐藏旧的三件套网格参数
-        # （module_count / cells_per_module / temps_per_module）—— 只藏字段不藏
-        # 标签会在表单里留一个孤立文字，看着像坏了。
-        # 滑杆型配置的预览标签（"拖动即时看效果"的那种），key -> QLabel
-        self._custom_previews: dict[str, QLabel] = {}
+        #    每一行的（左侧行标签, 字段控件）。选车后要整行隐藏旧的三件套网格参数
+        #    （module_count / cells_per_module / temps_per_module）—— 只藏字段不藏
+        #    标签会在表单里留一个孤立文字，看着像坏了。
+        # 滑杆型配置的预览标签（"拖动即时看效果"的那种），key -> QLabel。
+        # ⚠️ 已在上面按 _first_pass 初始化（early/all 那一趟），rest 那趟沿用，
+        #    绝不能在这里重新赋值 —— 那会把 early 建好的登记冲掉。
         # 数字框统一宽度 = max(基准, **本机字体实测**的最长文本)（用户
         # 2026-11-01 两轮点名"mV 的 V 没显示完全"）：固定 100 没把 suffix +
         # 右侧箭头(22) + 行内 textMargins(10+6) 算进去，"4500 mV" 必截。
@@ -3621,40 +3696,27 @@ class SettingsDialog(QDialog):
                                          QSizePolicy.Policy.Preferred)
 
                 # ------------------------------------------------------------
-                # 2026-11-29 第六轮（用户五张截图）：
-                #   #1「这个排版给我排好啊」—— 时间戳行「年/月/日」被撕成两段
-                #   #3「像这样同一行左侧的文字和右侧的框之间的间隔要相同」
-                #      —— 同一行里 行标签→第一个框 与 组内小标签→框 不一致
-                #
-                # 均分只给**三成员以上的组**（只有时间戳行）。用户截图 #1 要的是
-                # 「年/月/日 三个均匀铺满整行」，所以每个成员包成等宽子组，
-                # 子组内部是「小标签 + 控件」紧挨（spacing = _MERGE_GAP）。
-                # 子组按 stretch=1 等分余量 → 三组等距、行尾不再空 200px。
-                #
-                # ⛔ 两成员组（SOC/总电压来源、电压/温度范围、启动时最大化…）
-                #    **不包子组、保持紧挨**：它们本来就该紧凑（用户从没要求
-                #    "左右两半撑满"），包子组只会把行最小宽从 334 顶到 384，
-                #    反过来把面板撑宽 —— 与 G2「边框太宽」直接打架。
-                _ngroups = len(self._MERGE_GROUPS[_owner][1])
-                if _ngroups >= 3:
-                    _cell = QWidget()
-                    _cl = QHBoxLayout(_cell)
-                    _cl.setContentsMargins(0, 0, 0, 0)
-                    _cl.setSpacing(_MERGE_GAP)
-                    if _prefix is not None:
-                        _cl.addWidget(_small)
-                    _cl.addWidget(field)
-                    # 子组内不留余量：标签与控件紧挨，余量交给外层均分
-                    _h.addWidget(_cell, 1)
-                else:
-                    # ⛔ 没有小字就**别 addWidget** —— 空标签也会吃掉一个 spacing，
-                    #    把「行标签→首框」顶成 20px（本轮实测踩过）。
-                    if _prefix is not None:
-                        _h.addWidget(_small)
-                    _h.addWidget(field)
+                # 2026-11-29 第九轮（用户截图 #3「这个可以挨近一点」）：
+                # 「年/月/日」不再等分铺满整行，改回**成员紧挨**。
+                # ⛔ 别再恢复"每个成员包成等宽子组、stretch=1 均分"的排法
+                #    （2026-11-29 第六轮曾按「三个均匀铺满整行」这么做过）：
+                #    用户拿真机截图否掉了它 —— 实测（dpr=2 换算成逻辑 px）
+                #        [年 14][12][开关 40] …78… [月 13][12][开关 40] …79… [日 11][12][开关 40]
+                #    组内 12px 是对的，**组间 78px** 才是"太远"。成因就是子组
+                #    均分：三个子组各分到 1/3 行宽，多出来的余量全变成子组之间
+                #    的空白，开关被推得离自己的「月」字有 78px。
+                #    紧挨之后整行读作「时间戳显示 年·开关 月·开关 日·开关」一组，
+                #    与「电压范围 2500 mV ~ 4500 mV」同一个口径（用户同日还点名
+                #    「这个得挨近啊」）。
+                # ⚠️ 代价：行尾会空出余量（实测约 135px）—— 这与全表其它
+                #    「成员紧挨 + 余量归末尾」的行一致，不是缺陷。
+                # ⛔ 没有小字就**别 addWidget** —— 空标签也会吃掉一个 spacing，
+                #    把「行标签→首框」顶成 20px（第六轮实测踩过）。
+                if _prefix is not None:
+                    _h.addWidget(_small)
+                _h.addWidget(field)
                 # 每个成员都登记：值可以换成组内的那枚小标签，但不能缺 key。
                 self._custom_rows[spec["key"]] = (_small, field)
-                _merge_seen[_owner] = _merge_seen.get(_owner, 0) + 1
             else:
                 form.addRow(row_label, field)
                 self._custom_rows[spec["key"]] = (row_label, field)
@@ -3663,25 +3725,34 @@ class SettingsDialog(QDialog):
                 form.addRow(preview)
         # 末尾 stretch：余量**全部**归这里（见上面"已删除中点 stretch"的说明）。
         # ⛔ 必须在所有成员 addWidget 之后再加，否则后几个成员会被推到它右边。
-        # ⛔⛔ **三成员以上的组不加**：它们的子组按 stretch=1 均分余量（用户
-        #    2026-11-29 截图 #1 要的「三个均匀铺满整行」）。再补一枚末尾 stretch
-        #    就会跟三个子组**一起抢余量**，实测三组只用到 256/334、行尾空 78px
-        #    —— "均匀铺满"当场失效（_check/g1_spread2.py 的 tail=True 那两行）。
+        #
+        # 2026-11-29 第九轮：**所有**组都补末尾 stretch（3 成员的时间戳行也在内）。
+        #   第六轮那会儿 3 成员组靠子组 stretch=1 均分余量，所以特意跳过它；
+        #   现在它已改回「成员紧挨」（用户截图 #3「这个可以挨近一点」），
+        #   不补末尾 stretch 的话整行会**两端顶死、中间被拉开**——正是要修的病。
         #
         # 2026-11-29 第六轮续（用户图 1「改的不对啊，得均匀排布啊」）：
-        # 上面那句"余量全归末尾"对**2 成员组**是错的 —— 六个 2 成员组实测都是
-        # 「成员紧挨 + 行尾空 75」：1 枚开关 40、文字 155，整行只用到 255/330。
-        # 用户看到的正是右边那一大块空白。
-        # 正确口径（老口径，2026-11-28「一排分左右两部分」）：
         #   2 成员组**中点 + 末尾各一枚 stretch**，余量对半分 ——
         #   实测 [开关][48][文字 开关][37]，两侧留白接近，视觉均衡。
         #   ⛔ 别改成"只有中点"（= 两端顶死、中间 85px 大缝），用户没要两端对齐。
+        #
+        # 2026-11-29 第九轮续（用户截图 #4「这个得挨近啊，这个改了干嘛」）：
+        #   上面"中点 + 末尾各一枚 stretch"对**范围行**（[框][~][框]）是错的。
+        #   用户要的是「2500 mV ~ 4500 mV」读成一个整体、三颗紧挨，不是左右两半分。
+        #   ⛔ 别拿"上一轮刚改成对半分"当理由往回退：对半分只适合**两个带名字的
+        #      设置项**并排（SOC 数据来源 / 总电压来源、启动时最大化 / 保留任务栏）
+        #      —— 那是"一行两件事"；而范围行是**一件事的两个端点**，"~"夹在中间
+        #      必须贴着两边，否则读起来像两个孤立数字。
+        #   实测（改前，_check/_probe_r9.py）：box1 132..222 / ~ 299..310 / box2 320..410
+        #      → ~ 距左框 77px、距右框 10px，两边严重不对称（用户截图里 117 vs 12）。
+        #   改后（成员紧挨，余量全归末尾）：[框][10][~][10][框]…[行尾余量]。
+        _TIGHT_GROUPS = ("volt_limit_low", "temp_limit_low")
         for _owner, _h in _merge_layouts.items():
-            if len(self._MERGE_GROUPS[_owner][1]) >= 3:
-                continue
-            # 中点 stretch 只给**真有 2 个成员**的组；单成员组（主题那类）本来就
-            # 只有末尾那一枚，多插一枚会让整行中间空出一个大缝。
-            if len(self._MERGE_GROUPS[_owner][1]) >= 2:
+            _n = len(self._MERGE_GROUPS[_owner][1])
+            # 中点 stretch 只给「**两件独立设置**并排」的组；单成员组（主题那类）
+            # 与范围行（_TIGHT_GROUPS）都不要 —— 前者只有末尾那一枚，多插一枚
+            # 会让整行中间空出一个大缝；后者要的就是三颗紧挨。
+            if _n == 2 and _owner not in _TIGHT_GROUPS:
                 _h.insertStretch(1, 1)
             _h.addStretch(1)
 
@@ -4919,8 +4990,19 @@ class SettingsDialog(QDialog):
         # 它走样式表的 @ink_2@（暗灰），不再像正文一样又大又亮。
         label.setFont(ui_font(10.5))
         label.setObjectName("groupCaption")
-        # 2026-11-27：组间留白 8 → 6（与表单行距 12 → 8 一起收紧密度）。
-        label.setContentsMargins(0, 6, 0, 0)
+        # 2026-11-29 第九轮（用户截图 #5「这两行的间隔我还是不满意」）：6 → **0**。
+        # ⛔ 别再往回调：那 6px 是"分节标题上方比下方松"的**唯一**来源。
+        #    实测量化（改前，面板 532 宽，_check/_probe_r9_v.py）：
+        #        电压数据行数行 y=340 h=34 → divider y=382 h=1   gap 8
+        #        divider → caption 控件 y=391 h=25 margins(0,6,0,0) gap 8
+        #        标题**墨迹**实际在 397（391+6）→ 主题行 y=424        gap 8
+        #    也就是说 form.verticalSpacing(8) 一处都没错，是"控件矩形比文字
+        #    高 6px 且多出来的全在上边"让 divider→标题 = 15、标题→下一行 = 8，
+        #    上下差一倍 —— 用户看到的"标题上面松、下面挤"就是它。
+        #    归零后控件高 19（= 10.5pt 文字行高），divider→标题→首行 各 8，
+        #    垂直节奏与全表其它行一致。
+        # ⚠️ selftest.py 有判据钉着这个值（搜"分区标题上边距"），两处同改。
+        label.setContentsMargins(0, 0, 0, 0)
         return label
 
     def _section_header(self, form: QFormLayout, text: str) -> None:

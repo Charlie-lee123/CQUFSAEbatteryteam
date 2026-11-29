@@ -2552,8 +2552,14 @@ def check_tooltip_and_buttons(app: QApplication) -> None:
             # custom_values() 的取值口径全部不变；下面逐条钉住。
             assert form.verticalSpacing() == 8, \
                 f"表单行间距不是 8: {form.verticalSpacing()}"
-            assert cap.contentsMargins().top() == 6, \
-                f"分区标题上边距不是 6: {cap.contentsMargins().top()}"
+            # 2026-11-29 第九轮（用户截图 #5「这两行的间隔我还是不满意」）：
+            # 分区标题的上边距 6 → **0**。改前分节标题上方 15px、下方 8px
+            # （标题控件矩形比文字高 6px，多出的全在上边），上下差一倍。
+            # 归零后 divider → 标题 → 首行 各 8px，与全表行距一致。
+            # ⛔ 别改回 6：那会让"标题上面松、下面挤"回来（用户已两轮点名）。
+            assert cap.contentsMargins().top() == 0, \
+                (f"分区标题上边距不是 0（应为 0，与全表行距 8 一致）: "
+                 f"{cap.contentsMargins().top()}")
             from ui_controls import ChevronSpinBox as _Spin
             # 合并行成员**显式写死**（2026-11-27 三轮：时间戳行 3 → 4 枚、
             # 新增「启动时最大化」2 枚；2026-11-29 用户「这个还是单独一行吧」
@@ -4055,33 +4061,44 @@ def check_customization(app: QApplication) -> None:
                     _ax = _a.mapTo(_holder, QPoint(0, 0)).x()
                     _bx = _b.mapTo(_holder, QPoint(0, 0)).x()
                     _gaps.append(_bx - (_ax + _a.width()))
-                # 2026-11-28「一排分左右两部分」：分组行在中点也放了一枚
-                # stretch，于是相邻 gap 里恰好有一个"组间距"明显更大；其余
-                # 组内 gap 仍须 <=16。未分组的行（电压/温度范围 "~"）只有
-                # 末尾 stretch，全部 gap 仍须 <=16。
+                # 2026-11-29 第九轮（用户截图 #3「这个可以挨近一点」/ #4「这个得挨近啊」）：
+                # 合并行分**两种**排法，别混为一谈：
+                #   · **紧挨**（stretch 只有末尾那一枚）：一件事的多个端点/开关
+                #     ——「时间戳显示 年/月/日」「电压范围 2500 mV ~ 4500 mV」
+                #     「温度范围 0 ℃ ~ 55 ℃」。用户两张截图点名的就是这两类。
+                #   · **对半分**（中点 + 末尾各一枚）：一行并排**两件独立设置**
+                #     ——「SOC 数据来源 / 总电压来源」「启动时最大化 / 保留任务栏」
+                #     「暂停定位行数 / 行数（最大化）」。用户没提，保持原样。
+                # ⛔ 别再一律改成对半分（范围行的 "~" 会被推开 77px），
+                #    也别一律改紧挨（两件独立设置会挤在左边、右边一大片空白）。
                 _spacers = [_lay.itemAt(i).spacerItem()
                             for i in range(_lay.count())
                             if _lay.itemAt(i).spacerItem() is not None]
-                if len(_spacers) >= 2:
+                _tight = _label_text in ("时间戳显示", "电压范围", "温度范围")
+                if _tight:
+                    assert len(_spacers) == 1, \
+                        (f"合并行「{_label_text}」应紧挨（stretch 只有末尾 1 枚），"
+                         f"实际 {len(_spacers)} 枚")
+                    assert _gaps and max(_gaps) <= 16, \
+                        (f"合并行「{_label_text}」成员没紧挨（被空白缝顶开）："
+                         f"gaps={_gaps}")
+                else:
                     assert len(_spacers) == 2, \
-                        (f"合并行「{_label_text}」stretch 数 {len(_spacers)}"
-                         f" ≠ 2（中间 + 末尾各一个）")
+                        (f"合并行「{_label_text}」stretch 数 {len(_spacers)} ≠ 2"
+                         f"（两件独立设置并排，应中点 + 末尾各一个）")
                     assert len(_gaps) >= 2, \
                         f"合并行「{_label_text}」分成两组后 gap 太少：{_gaps}"
                     _big_i = max(range(len(_gaps)), key=lambda i: _gaps[i])
                     _inner = [g for i, g in enumerate(_gaps) if i != _big_i]
                     assert _inner and max(_inner) <= 16, \
                         (f"合并行「{_label_text}」组内有空白缝顶开：gaps={_gaps}")
-                    # 行自己把字段列撑满时（4 枚开关的时间戳行实测）余量为 0，
-                    # 中间 stretch 分不到空间、全部 gap 都是 spacing；此时
-                    # 上面"两枚 stretch"的结构判据已经证明分成了两组。
+                    # 行自己把字段列撑满时余量为 0，中间 stretch 分不到空间、
+                    # 全部 gap 都是 spacing；此时上面"两枚 stretch"的结构判据
+                    # 已经证明分成了两组。
                     if max(_gaps) > 16:
                         assert _gaps[_big_i] > max(_inner), \
                             (f"合并行「{_label_text}」没分成间距明显的两组："
                              f"gaps={_gaps}")
-                else:
-                    assert _gaps and max(_gaps) <= 16, \
-                        f"合并行「{_label_text}」控件被空白缝顶开：gaps={_gaps}"
                 _last = _children[-1]
                 _last_right = (_last.mapTo(_holder, QPoint(0, 0)).x()
                                + _last.width())
@@ -4096,22 +4113,19 @@ def check_customization(app: QApplication) -> None:
                 #    只是没把余量摊到控件之间的缝里。所以判据改成三选一：
                 #      ① 余量够大（> max(40, 宽//5)）—— 老规格；
                 #      ② 行内自然宽正好把列撑满（本行自己填满）；
-                #      ③ 余量 ≥ 0、所有缺口 ≤16、且**末尾确实有 stretch**（真正的
-                #         "余量归到末尾"的机制判据，比量像素更准）；
-                #      ④ 2026-11-29 第六轮新增：**三成员以上的组**按子组
-                #         stretch=1 均分整行（用户截图 #1 要的「三个均匀铺满
-                #         整行」）。这种行**故意没有末尾 stretch**，余量全摊进
-                #         三个子组，末控件右缘正好贴容器右缘（_slack == 0）。
-                #         判据：成员数 ≥3 且 _slack 很小。
+                #      ③ 余量 ≥ 0 且**末尾确实有 stretch**（真正的
+                #         "余量归到末尾"的机制判据，比量像素更准）。
+                # ⚠️ 2026-11-29 第九轮删掉了原来的情形 ④「三成员组按子组
+                #    stretch=1 均分、故意没有末尾 stretch」—— 那条排法已被
+                #    用户截图 #3 否掉（组间 78px 太远），时间戳行现在也有末尾
+                #    stretch，结构上与其它合并行一致。
                 _self_filled = _holder.sizeHint().width() >= _holder.width() - 40
                 _has_tail_stretch = (
                     _lay.count() > 0 and _lay.itemAt(_lay.count() - 1).spacerItem()
                     is not None)
-                _spread_group = len(_members) >= 3 and _slack <= 2
                 assert _slack >= 0 and (
                     _slack > max(40, _holder.width() // 5)
-                    or _self_filled or _has_tail_stretch
-                    or _spread_group), \
+                    or _self_filled or _has_tail_stretch), \
                     (f"合并行「{_label_text}」余量没归到末尾 stretch："
                      f"末控件右缘={_last_right} / 容器宽={_holder.width()} / "
                      f"余量={_slack} / sizeHint={_holder.sizeHint().width()} / "
