@@ -360,7 +360,7 @@ def _bucket_stream(path: str, vehicle: str | None, before_ts: str | None,
 
     ---- 两阶段（2026-11-21，实测 SQL 170.8ms → 52.6ms，结果逐行相同）---------
     老实现一条 SQL 边扫边取 ``raw``：为 300 个采样点要拖出 5.7 万行、每行 1.7 KB
-    的正文，有效率 0.5%（见 ``devtools/_perf_replay_hist.py``）。改成两段：
+    的正文，有效率 0.5%。改成两段：
       ① **只读 ts**：走覆盖索引 ``idx_frames_vehicle_ts``（查询计划是
          ``SEARCH frames USING COVERING INDEX``），Python 侧按绝对桶号去重，
          凑够 ``limit`` 个桶立刻停；

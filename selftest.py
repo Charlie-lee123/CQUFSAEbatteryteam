@@ -3927,6 +3927,32 @@ def check_customization(app: QApplication) -> None:
             assert caption_y("日志") > caption_y("界面按钮"), \
                 "日志一节应在界面按钮的下方"
 
+            # 5b) 2026-11-29 第六轮（用户截图 #2「设置边框用不了这么宽」）：
+            #     「界面按钮」的开关网格必须**按可用宽度自适应列数**，
+            #     且任何列数下落定的开关都**不许被压到 minimumSizeHint 以下**。
+            #     ⛔ 这条专治本轮踩过的坑：当时只把 sizeHint 报成 2 列（让面板
+            #        能变窄），但网格仍按 4 列排布，4 列真实需求 503 > 实际 462，
+            #        于是 18 颗开关里有 10 颗被压扁、文字被裁。
+            #        **"允许变窄"和"真的重排"是两件事** —— 断言必须落到几何上。
+            _grid_widget = next(iter(dialog._button_switches.values())).parentWidget()
+            assert _grid_widget is not None, "找不到按钮网格容器"
+            _cols = _grid_widget._columns
+            assert 2 <= _cols <= 4, f"按钮网格列数越界：{_cols}"
+            _need = _grid_widget._column_demand(_cols)
+            assert _need <= _grid_widget.width() + 1, \
+                (f"按钮网格按 {_cols} 列排，需要 {_need}px 但只有 "
+                 f"{_grid_widget.width()}px（会被压扁）")
+            _crushed = [key for key, _sw in _grid_widget.switches.items()
+                        if (_sw.width() < _sw.minimumSizeHint().width()
+                            or _sw.height() < _sw.minimumSizeHint().height())]
+            assert not _crushed, \
+                f"这些开关被压到最小尺寸以下（文字会被裁）：{_crushed}"
+            # 网格高度必须等于它自己的真实需求（否则留白或裁行）
+            assert abs(_grid_widget.height()
+                       - _grid_widget._grid.sizeHint().height()) <= 1, \
+                (f"按钮网格高度 {_grid_widget.height()} ≠ 网格真实需求 "
+                 f"{_grid_widget._grid.sizeHint().height()}")
+
             # ---- 6) 本轮的用户要求：字段对齐 / 输入框内文字上下留白一致 /
             #         滚轮不许改数字 ----
             # 6a) 所有字段共用同一个左边缘。以前「主题/毛玻璃」一张表单、每个分节
@@ -3954,8 +3980,26 @@ def check_customization(app: QApplication) -> None:
                  + "、".join(f"{type(w).__name__}={left_x(w)}" for w in fields))
             _common_x = next(iter(edges))
             for _label_text, _members in dialog._MERGE_GROUPS.values():
-                _holder = dialog._custom_widgets[_members[0]].parentWidget()
-                assert _holder is not None, f"合并行「{_label_text}」没有字段容器"
+                # ⛔ 2026-11-29 第六轮：不能再拿 `_custom_widgets[首成员].parentWidget()`
+                #    当 holder —— 三成员组（时间戳行）的成员被包进了**等宽子组**，
+                #    它的 parentWidget() 是那个子组、不是整行的容器。
+                #    最可靠的口径：**从 form 里按行标签反查 holder** ——
+                #    那就是 `form.addRow(行标签, holder)` 当初挂进去的那个控件，
+                #    与布局怎么套子组无关。
+                _holder = None
+                from PySide6.QtWidgets import QFormLayout as _FormLayoutMerge
+                _fm = dialog.form
+                for _r in range(_fm.rowCount()):
+                    _li = _fm.itemAt(_r, _FormLayoutMerge.ItemRole.LabelRole)
+                    _fi = _fm.itemAt(_r, _FormLayoutMerge.ItemRole.FieldRole)
+                    if (_li is not None and _li.widget() is not None
+                            and isinstance(_li.widget(), _QLabel)
+                            and _li.widget().text() == _label_text
+                            and _fi is not None and _fi.widget() is not None):
+                        _holder = _fi.widget()
+                        break
+                assert _holder is not None, (
+                    f"合并行「{_label_text}」没有字段容器（按行标签反查失败）")
                 # ⚠️ 有的合并行会按当前车辆状态**整行隐藏**（「电压/温度数据行数」
                 #    没选车时就藏，见 _sync_row_hint_widgets）——隐藏行的几何没有
                 #    意义（实测左缘量到 24），跳过不判。
@@ -3965,8 +4009,23 @@ def check_customization(app: QApplication) -> None:
                     f"合并行「{_label_text}」的容器没贴到字段竖线: " \
                     f"{left_x(_holder)} vs {_common_x}"
                 for _key in _members:
-                    assert dialog._custom_widgets[_key].parentWidget() is _holder, \
-                        f"合并键 {_key} 不在同一行容器里"
+                    _w = dialog._custom_widgets[_key]
+                    # 2026-11-29 第六轮：三成员以上的组（目前只有时间戳行）
+                    # 每个成员包在一个**等宽子组**里（子组内是「小标签+控件」，
+                    # 子组间按 stretch=1 均分，见 ui_settings._build_custom_section）。
+                    # 于是真控件的父控件是 holder 本身（两成员组）或它的**子组**
+                    # （三成员组）。判据：往上最多两层必须碰到 holder。
+                    _node = _w.parentWidget()
+                    _in_row = False
+                    for _ in range(3):
+                        if _node is None:
+                            break
+                        if _node is _holder:
+                            _in_row = True
+                            break
+                        _node = _node.parentWidget()
+                    assert _in_row, \
+                        (f"合并键 {_key} 不在同一行容器里（往上三层没碰到 holder）")
                 # QA 真机抓到的缺陷：小标签默认 Preferred，吃光字段列的余量，
                 # 把两端控件顶开（~ 宽 670px、两框相隔 700+px）。上面只钉了
                 # 容器左缘，抓不到内层被拉开 —— 这里按**真实几何**钉紧：
@@ -4026,18 +4085,26 @@ def check_customization(app: QApplication) -> None:
                 #      ① 余量够大（> max(40, 宽//5)）—— 老规格；
                 #      ② 行内自然宽正好把列撑满（本行自己填满）；
                 #      ③ 余量 ≥ 0、所有缺口 ≤16、且**末尾确实有 stretch**（真正的
-                #         "余量归到末尾"的机制判据，比量像素更准）。
+                #         "余量归到末尾"的机制判据，比量像素更准）；
+                #      ④ 2026-11-29 第六轮新增：**三成员以上的组**按子组
+                #         stretch=1 均分整行（用户截图 #1 要的「三个均匀铺满
+                #         整行」）。这种行**故意没有末尾 stretch**，余量全摊进
+                #         三个子组，末控件右缘正好贴容器右缘（_slack == 0）。
+                #         判据：成员数 ≥3 且 _slack 很小。
                 _self_filled = _holder.sizeHint().width() >= _holder.width() - 40
                 _has_tail_stretch = (
                     _lay.count() > 0 and _lay.itemAt(_lay.count() - 1).spacerItem()
                     is not None)
+                _spread_group = len(_members) >= 3 and _slack <= 2
                 assert _slack >= 0 and (
                     _slack > max(40, _holder.width() // 5)
-                    or _self_filled or _has_tail_stretch), \
+                    or _self_filled or _has_tail_stretch
+                    or _spread_group), \
                     (f"合并行「{_label_text}」余量没归到末尾 stretch："
                      f"末控件右缘={_last_right} / 容器宽={_holder.width()} / "
                      f"余量={_slack} / sizeHint={_holder.sizeHint().width()} / "
-                     f"末尾有 stretch={_has_tail_stretch}")
+                     f"末尾有 stretch={_has_tail_stretch} / "
+                     f"成员数={len(_members)}")
 
             # 6a-1) 外观区那三只下拉框**同宽且左右缘都对齐**（用户 2026-11-21：
             #     「请把框的宽度缩小，而且要对齐」）。以前主题/界面材质是 FIELD_W、

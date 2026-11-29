@@ -114,7 +114,7 @@ def lockup_pixmap(scheme: str, logical_width: float,
 
 
 def app_icon() -> QIcon:
-    """窗口/任务栏图标：打包好的多尺寸 app.ico（纯白底 L3 超椭圆 + 竖排组合）。
+    """窗口/任务栏图标：打包好的多尺寸 app.ico（深色圆角瓦片 + 横排队标，闪电为品牌红）。
 
     必须显式设给 QApplication —— PyInstaller 的 --icon 只管 **exe 文件本身**的图标
     （资源管理器里显示的那个），运行时窗口图标不会自动跟着走，

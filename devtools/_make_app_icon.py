@@ -3,7 +3,7 @@
 
 为什么要有这个脚本：``app.ico`` 是**派生资产**，源头是 ``assets/*.svg`` 的矢量队标。
 以前靠手工渲染，改一次颜色就得重新猜一遍圆角/渐变的数值 —— 现在数值全落在下面的
-常量里，换标只换 ``--svg`` 一个参数。
+常量里，换标只换 ``--svg`` 一个参数；闪电颜色由 ``--bolt`` 给（默认品牌红）。
 
 几何对齐 2026-10-12 那版（用户只提出「闪电要变红」，其余一律不许漂）：
   · 画布满幅圆角矩形，半径 18.55%（256 上实测 47.5px）
@@ -22,6 +22,7 @@
 用法：
     python devtools/_make_app_icon.py                      # 默认队标 → assets/app.ico
     python devtools/_make_app_icon.py --svg X.svg --out Y.ico
+    python devtools/_make_app_icon.py --bolt none          # 保留 SVG 原色（不改成品牌红）
     python devtools/_make_app_icon.py --master 1024        # 顺便导母版 PNG
     python devtools/_make_app_icon.py --preview 256        # 只导一张 PNG 看效果
 """
@@ -34,13 +35,18 @@ import struct
 import sys
 
 from PIL import Image
-from PySide6.QtCore import QByteArray, QPointF, QRectF, Qt
+from PySide6.QtCore import QByteArray, QRectF, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPainterPath
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_SVG = os.path.join(_ROOT, "assets", "mark_mono_white.svg")
 DEFAULT_OUT = os.path.join(_ROOT, "assets", "app.ico")
 DEFAULT_MASTER = os.path.join(_ROOT, "docs", "images", "app_icon_1024.png")
+
+# 品牌色：队标里那条闪电的 fill。``mark_mono_white.svg`` 是**单色**源（全白），
+# 直接拿它出图标会得到一枚白闪电 —— 和 logo 不符（2026-11-05 用户就是为这个找上门的）。
+# 所以默认在渲染前把 ``id="lightning"`` 那条 path 改成品牌红；``--bolt none`` 可关。
+BOLT_RED = "#E60012"
 
 # ---- 与原图标逐像素对齐的设计常量 ------------------------------------------
 TILE_RADIUS = 0.1855          # 圆角半径 / 画布边长（256 实测 47.5 → 0.1855）
@@ -63,10 +69,26 @@ ALPHA_GAMMA = {16: 0.70, 20: 0.74, 24: 0.78, 32: 0.84, 40: 0.89}
 SIZES = (16, 20, 24, 32, 40, 48, 60, 64, 72, 96, 128, 160, 192, 256)
 
 
-def _renderer(path: str):
+def _renderer(path: str, bolt: str = ""):
+    """读 SVG；给了 ``bolt``（如 ``#E60012``）就把闪电那条 path 的 fill 换掉。
+
+    只认 ``id="lightning"``：换成别的队标 SVG（没有这条 id）时原样不动，
+    不会误改到字母。``bolt="none"`` = 保持 SVG 原色。
+    """
+    import re
+
     from PySide6.QtSvg import QSvgRenderer
     with open(path, "rb") as fh:
         data = fh.read()
+    if bolt and bolt.lower() != "none":
+        text = data.decode("utf-8")
+        patched, hits = re.subn(
+            r'(<path\s+id="lightning"[^>]*?)fill="#[0-9A-Fa-f]{3,8}"',
+            lambda m: f'{m.group(1)}fill="{bolt}"', text)
+        if hits:
+            data = patched.encode("utf-8")
+        else:
+            print(f"  ⚠️ {os.path.basename(path)} 里没有 id=\"lightning\"，闪电颜色未改")
     renderer = QSvgRenderer(QByteArray(data))
     if not renderer.isValid():
         raise SystemExit(f"FAIL 无效 SVG: {path}")
@@ -246,6 +268,7 @@ def _save_ico(images: dict[int, Image.Image], out: str) -> None:
 def main(argv: list[str]) -> int:
     svg, out, preview = DEFAULT_SVG, DEFAULT_OUT, 0
     master = 0
+    bolt = BOLT_RED
     args = argv[1:]
     while args:
         flag = args.pop(0)
@@ -253,6 +276,8 @@ def main(argv: list[str]) -> int:
             svg = args.pop(0)
         elif flag == "--out":
             out = args.pop(0)
+        elif flag == "--bolt":
+            bolt = args.pop(0)
         elif flag == "--master":
             master = int(args.pop(0)) if args and args[0].isdigit() else 1024
         elif flag == "--preview":
@@ -262,7 +287,7 @@ def main(argv: list[str]) -> int:
             return 2
 
     app = QGuiApplication(argv)  # noqa: F841  QImage/QPainter 需要
-    renderer = _renderer(svg)
+    renderer = _renderer(svg, bolt)
 
     if preview:
         image = _render_icon(preview, renderer)
