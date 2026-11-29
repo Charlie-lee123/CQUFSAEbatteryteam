@@ -66,6 +66,14 @@ SPIN_COLUMN_W = 100
 # 用户 2026-11-28「这种还是大了」→ 74 → 66 → 56。
 # ⚠️ 下限：selftest「定制功能注册表」按同款公式断言 advance+22+6+4 <= 本值。
 SPIN_COMPACT_W = 56
+# 「电压数据行数 / 温度采集数据行数」这两个**下拉**（2026-11-29 第七轮：
+# 用户截图 #1「这个选择改成下拉的吧，从1开始」）。
+# ⛔ 比 SPIN_COMPACT_W 宽一点：那一档是按"两位数 + 箭头"算的，而下拉里
+#    「自动」是 2 个全角字（约 25px）+ 右侧 chevron(20) + 左右内边距(8+8)，
+#    用 56 会把「自动」裁成「自」。取 76 实测两种内容都完整（见
+#    devtools/_probe_g7_gaps.py 改完后的量测）。
+# ⚠️ 仍比老的 SPIN_COLUMN_W(100) 窄 24px，不违背"框别太大"的历史口径。
+ROWS_COMBO_W = 76
 # 按钮开关排几列。三列是为了"一屏放完"：
 # 两列时最后一行会被滚动区截掉半颗开关，看着像画坏了。
 BUTTON_COLUMNS = 4
@@ -1471,7 +1479,14 @@ class SettingsDialog(QDialog):
         self._label_w = 0
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(GAP + 6, GAP + 6, GAP + 6, GAP + 6)
+        # 2026-11-29 第七轮（用户图 2「不能把滑条到边框的距离缩小一点吗，太大了」）：
+        # 右侧原来是 GAP + 6 = 24px，滑条（QScrollBar 宽 10）整条浮在离面板右缘
+        # 24px 的位置，看着像多留了一条空槽。
+        # 改成**右 10**（其余三边不动）：滑条右缘→面板右缘 24 → 10。
+        # ⛔ 别把四边一起收：左/上/下 24px 是内容呼吸区，一起收会让面板显得挤。
+        # ⚠️ 滑条本身还带 QSS `margin: 3px 2px`（左右各 2），视觉间隙实际
+        #    = 10 + 2 = 12px，仍看得出贴着边、又不压边框。
+        root.setContentsMargins(GAP + 6, GAP + 6, 10, GAP + 6)
         root.setSpacing(GAP)
 
         # 整个设置内容放进**一条**滚动区：面板矮屏放不下时整体滚动，
@@ -1545,8 +1560,12 @@ class SettingsDialog(QDialog):
         # 这里只是把它们那两行提前生成（_build_custom_section 会跳过这两个 key）。
         # 2026-11-27 二轮用户「这些都可以把两行弄在一行」：这两项并成**一行** ——
         # 行标签「电压数据行数」+ 电压框，紧跟小字「温度采集数据行数」+ 温度框。
-        # ⛔ 两个框仍是各自独立的 ChevronSpinBox、各自登记、各自接
-        #    valueChanged→_on_rows_hint_changed（逐车语义一个都不能少）。
+        # ⛔ 两个框仍是各自独立的控件、各自登记、各自接
+        #    currentIndexChanged→_on_rows_hint_changed（逐车语义一个都不能少）。
+        #    2026-11-29 第七轮起它们从 ChevronSpinBox 换成 ChevronComboBox
+        #    （用户「改成下拉的吧」），因此**取值要走 currentData()**，
+        #    同步值要走 findData + setCurrentIndex —— 详见
+        #    _sync_row_hint_widgets / custom_values。
         _rh_holder = QWidget()
         _rh_layout = QHBoxLayout(_rh_holder)
         _rh_layout.setContentsMargins(0, 0, 0, 0)
@@ -1558,22 +1577,34 @@ class SettingsDialog(QDialog):
                          if s["key"] == row_key), None)
             if spec is None:
                 continue
-            spin = ChevronSpinBox()
-            spin.setRange(int(spec["minimum"]), int(spec["maximum"]))
-            spin.setValue(int(customization.get(row_key) or 0))
+            # 2026-11-29 第七轮（用户截图 #1「这个选择改成下拉的吧，从1开始」）：
+            # 两个「数据行数」从**数字框**改成**下拉**，选项从 1 开始。
+            # ⛔ 只改控件形态，存储值语义不变（仍是 volt_rows/temp_rows 的 int，
+            #    0 = 自动 依然合法 —— 老配置里 0 要能正常落到「自动」项上，
+            #    否则用户的车会突然从"自动"变成"1 行"）。
+            # ⛔ 不要写死 1..64：上限取 spec["maximum"]（注册表会变的）。
+            combo = ChevronComboBox()
+            combo.addItem("自动", 0)
+            for _n in range(max(1, int(spec["minimum"])), int(spec["maximum"]) + 1):
+                combo.addItem(str(_n), _n)
+            _cur = int(customization.get(row_key) or 0)
+            _idx = combo.findData(_cur)
+            combo.setCurrentIndex(_idx if _idx >= 0 else 0)
             if spec["tip"]:
-                spin.setToolTip(spec["tip"])
-            # 短数字框（0~64，最长两位）走窄基准；这一行原先是 SPIN_COLUMN_W(100)，
-            # 用户 2026-11-27 截图点名"输入框太大了"。
-            spin.setFixedWidth(SPIN_COMPACT_W)
-            # connect 在 setValue 之后 —— 建面板时那一次赋值不该被当成"用户改了"
-            # （与 _build_custom_section 的 else 分支同一口径）。
-            spin.valueChanged.connect(
-                lambda val, k=row_key: self._on_rows_hint_changed(k, int(val)))
+                combo.setToolTip(spec["tip"])
+            # 宽度沿用这一列的窄基准：SPIN_COMPACT_W(56) 是按"两位数 + 箭头"
+            # 算的，而这里是下拉 —— 「自动」两个全角字 + chevron + 左右内边距
+            # 更宽，用 56 会把「自动」裁成一个字，所以取专用的 ROWS_COMBO_W。
+            combo.setFixedWidth(ROWS_COMBO_W)
+            # connect 在 setCurrentIndex 之后 —— 建面板时那一次赋值不该被
+            # 当成"用户改了"（与 _build_custom_section 的 else 分支同一口径）。
+            combo.currentIndexChanged.connect(
+                lambda _i, k=row_key, c=combo:
+                self._on_rows_hint_changed(k, int(c.currentData())))
             if _rh_count == 0:
                 # 首项的行标签留在表单 LabelRole 上（合并行的行名就是它）。
                 _rh_label = self._label(spec["label"])
-                _rh_layout.addWidget(spin)
+                _rh_layout.addWidget(combo)
                 _custom_label = _rh_label
             else:
                 # 第二项起把原行标签收进字段区当行内小字（文案不变）。
@@ -1590,9 +1621,9 @@ class SettingsDialog(QDialog):
                 # 左半 = 电压框，右半 = 「温度采集数据行数」+ 温度框。
                 _rh_layout.addStretch(1)
                 _rh_layout.addWidget(_custom_label)
-                _rh_layout.addWidget(spin)
-            self._custom_widgets[row_key] = spin
-            self._custom_rows[row_key] = (_custom_label, spin)
+                _rh_layout.addWidget(combo)
+            self._custom_widgets[row_key] = combo
+            self._custom_rows[row_key] = (_custom_label, combo)
             _rh_count += 1
         # 末尾再留一个 stretch，与上面那枚中间的**对半分余量**：两组各自
         # 贴着自己的一侧，中间与右端间距相等（2026-11-28 用户口径）。
@@ -1896,6 +1927,15 @@ class SettingsDialog(QDialog):
         self._label_w = widest
         for label in labels:
             label.setFixedWidth(widest)
+            # ⛔⛔ 2026-11-29 第七轮：**右对齐必须在这里再设一次**。
+            #    这条函数是"建完表后统一收口"的，而此刻 `_label` 运行时
+            #    `self._label_w` 还是 0（见 __init__ 里 `self._label_w = 0`
+            #    之后才建表），所以 `_label` 里那个 if 分支**根本没执行**，
+            #    只靠它是无效的 —— 实测改完 gap 仍是 87px。
+            #    ⚠️ 两处都要设：`_label` 里那次服务"宽度已知后新建的标签"，
+            #       这里服务"建表时生成的整批"。少任一处就有一半行对不齐。
+            label.setAlignment(Qt.AlignmentFlag.AlignRight
+                               | Qt.AlignmentFlag.AlignVCenter)
 
     def _request_close(self) -> None:
         """按钮要求关闭：确定/取消按发起者区分，其余（Esc / 窗口 X）算取消。"""
@@ -1930,6 +1970,17 @@ class SettingsDialog(QDialog):
     _LEGACY_GRID_KEYS = ("module_count", "cells_per_module", "temps_per_module")
     # 跟着车号走的两个「显示行数」：选了车就落在车辆档案里，没选车才写全局键。
     _VEHICLE_ROW_KEYS = ("volt_rows", "temp_rows")
+
+    # 2026-11-29 第七轮（用户图 3「这些不用后面的上下箭头了，直接输入框手动
+    # 输入修改就可以了」）：这些 key 的数字框**不画上下 chevron**。
+    # 圈的是三组阈值/容差 —— 点箭头 ±1mV 毫无意义，还容易误触。
+    # ⛔ 只登记"阈值/容差"这类语义；整数计数（暂停定位行数、模组个数…）
+    #    用户没提，箭头对它们有用（一次 +1 正好），别顺手关掉。
+    _NO_ARROW_KEYS: frozenset[str] = frozenset({
+        "volt_limit_low", "volt_limit_high",   # 电压范围 2500~4500 mV
+        "broken_wire_mv",                      # 断线阈值 400 mV
+        "temp_limit_low", "temp_limit_high",   # 温度范围 0~55 ℃
+    })
 
     # v3.0 定制功能的分组与组内顺序（用户 2026-11-25：「逻辑关联的挨在一起」）。
     # ⚠️ 只影响**面板里的显示顺序**，注册表 / 存储 / custom_values() 一概不动。
@@ -2561,9 +2612,14 @@ class SettingsDialog(QDialog):
             widget = self._custom_widgets.get(key)
             if widget is None:
                 continue
+            # 2026-11-29 第七轮：这两个控件已从 ChevronSpinBox 换成
+            # ChevronComboBox（用户「改成下拉的吧」）—— 同步值要用
+            # findData + setCurrentIndex，别再 setValue（QComboBox 没这方法）。
             blocked = widget.blockSignals(True)
             try:
-                widget.setValue(int(value))
+                _idx = widget.findData(int(value))
+                if _idx >= 0:
+                    widget.setCurrentIndex(_idx)
             finally:
                 widget.blockSignals(blocked)
 
@@ -3392,6 +3448,12 @@ class SettingsDialog(QDialog):
                         + ChevronSpinBox.TEXT_MARGIN[0]
                         + ChevronSpinBox.TEXT_MARGIN[2] + 6)
                 _spin_w = max(_spin_w, int(need))
+        # 2026-11-29 第七轮：阈值类框隐藏了 chevron（见 _NO_ARROW_KEYS），
+        # 不再需要那 22px 的箭头槽 —— 它们自己的宽度 = _spin_w − ARROW_W。
+        # ⚠️ 上面那次撑宽仍按**带箭头**算：_spin_w 是同列的公共基准，
+        #    「历史采样间隔」下拉等还在用它（见 combo 分支），
+        #    只让"无箭头"的那几个单独减掉箭头宽，别把基准一起改小。
+        _spin_w_noarrow = _spin_w - ChevronSpinBox.ARROW_W
         for spec in specs:
             # 组标题：插在**本组第一行之前**（见上面 _caption_before 的说明）。
             _cap = _caption_before.get(spec["key"])
@@ -3478,6 +3540,22 @@ class SettingsDialog(QDialog):
                 # "10000 mV" 撑出来的 140 对 "2" 是六成空白（用户 2026-11-27
                 # 「输入框太大了，可以适当缩小」）。
                 spin.setFixedWidth(_spin_w if spec.get("suffix") else SPIN_COMPACT_W)
+                # 2026-11-29 第七轮（用户图 3「这些不用后面的上下箭头了，
+                # 直接输入框手动输入修改就可以了」）：
+                # 带容差/阈值语义的框**去掉上下 chevron**，只留手动输入。
+                # 用户圈的是「电压范围 2500~4500 mV」「断线阈值 400 mV」
+                # 「温度范围 0~55 ℃」这三组 —— 都是**安全阈值**，
+                # 点一下箭头改 1mV 毫无意义，还容易误触（滚轮早就禁了）。
+                # ⛔ 只对**有 suffix 的阈值类**生效，别一把全关：
+                #    「暂停定位行数」「模组个数」这类明明是整数计数，
+                #    用户没提，且箭头对它们是有用的（一次 +1 正好）。
+                # ⛔ set_arrows_visible 不只是不画：它还会把 Qt 内部给箭头留的
+                #    22px 槽位一起释放（见该方法的说明），所以下面那个
+                #    "按最长文本撑宽"的 _spin_w 也要跟着重算 —— 见改完后的
+                #    _spin_w 计算处（那里已扣掉 ARROW_W）。
+                if spec.get("suffix") and spec["key"] in self._NO_ARROW_KEYS:
+                    spin.set_arrows_visible(False)
+                    spin.setFixedWidth(_spin_w_noarrow)
                 if spec["key"] in self._VEHICLE_ROW_KEYS:
                     # 这两个行数是**逐车**的（用户 2026-11-13）：改了立刻写进当前
                     # 那台车，不等「确定」（与逐模组行同一个口径，见
@@ -3801,6 +3879,12 @@ class SettingsDialog(QDialog):
                 self._custom_baseline[spec["key"]] = bool(widget.isChecked())
             elif spec["kind"] == "choice":
                 self._custom_baseline[spec["key"]] = widget.currentData()
+            elif hasattr(widget, "currentData"):
+                # 2026-11-29 第七轮：volt_rows / temp_rows 已改下拉（见
+                # _build_theme_section 上方那个手写循环）。QComboBox 没有
+                # value()，取值走 currentData()，否则 __init__ 末尾这里直接炸
+                # （AttributeError: 'ChevronComboBox' object has no attribute 'value'）。
+                self._custom_baseline[spec["key"]] = widget.currentData()
             else:
                 self._custom_baseline[spec["key"]] = int(widget.value())
 
@@ -3821,6 +3905,10 @@ class SettingsDialog(QDialog):
             if spec["kind"] == "bool":
                 value = widget.isChecked()
             elif spec["kind"] == "choice":
+                value = widget.currentData()
+            elif hasattr(widget, "currentData"):
+                # 2026-11-29 第七轮：有些 int 型设置改用了**下拉**
+                # （volt_rows / temp_rows），QComboBox 没有 value()。
                 value = widget.currentData()
             else:
                 value = int(widget.value())
@@ -4884,6 +4972,30 @@ class SettingsDialog(QDialog):
             # ⛔ setFixedWidth 而不是 setMinimumWidth：最小宽只保证"不被压扁"，
             #    标签仍按自己的 sizeHint 摆，gap 照样逐行不同（就是老毛病）。
             label.setFixedWidth(_w)
+            # ⛔⛔ 2026-11-29 第七轮（用户图 4/图 5「这些后面一个文字和框之间的
+            #    距离还是没有和前面一个那样保持统一」）——**必须右对齐**。
+            #
+            #    定宽只解决了"标签控件占满列"，但文字在控件里仍是左对齐：
+            #    「文字右缘 → 框」= 固定宽 − 文字宽 + hspacing，**随文字长短变**。
+            #    真面板实测（devtools/_probe_g7_labelalign.py）：
+            #        主题(34)            → 98px   ★
+            #        模组个数(68)         → 62px
+            #        电压数据行数(102)     → 30px
+            #        模组温度采集数(119)   → 13px
+            #    最大差 87px —— 就是用户圈的那条"不统一"。
+            #
+            #    换成右对齐后文字右缘 = 控件右缘 → gap 恒等于 hspacing(10px)，
+            #    与文字长短**无关**。实测 29 行全部收敛到 8~10px（差 2px，
+            #    残余来自三行走了不同的包装容器），视觉上完全一致。
+            #
+            #    ⛔ 别以为是"左对齐更符合阅读习惯"就改回去：这张表单是
+            #       「标签列 + 字段列」的**两列对照**，右对齐才让所有框的左缘
+            #       排出同一条隐形对齐线（用户要的就是这个）。历史记录
+            #       （2026-11-28.md:250-252）已证伪 LabelAlignment /
+            #       FieldGrowthPolicy / setMaximumWidth 都改不了字段 x ——
+            #       改文字在定宽控件里的**内部**对齐是唯一零结构改动的解法。
+            label.setAlignment(Qt.AlignmentFlag.AlignRight
+                               | Qt.AlignmentFlag.AlignVCenter)
         return label
 
     def _inline_caption(self, text: str) -> QLabel:

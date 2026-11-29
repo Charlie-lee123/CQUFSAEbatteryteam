@@ -3312,8 +3312,15 @@ def _measure_ink_center(widget) -> float | None:
             start = x
         prev = x
     runs.append((start, prev))
-    chev_lo = w - int(16 * dpr)          # chevron 墨迹起点再留 2px
-    runs = [r for r in runs if r[1] < chev_lo] or runs[:1]
+    # ⛔ 只有**真带箭头**的控件才剔除右侧 chevron 尾段（自绘墨迹恒在
+    #    [w-14, w-6]）。2026-11-29 第七轮：阈值类数字框已
+    #    set_arrows_visible(False)（用户图 3「不用后面的上下箭头了」），
+    #    框里根本没有 chevron；此时若仍按 w-16 剔尾段，会把居中文字的最后
+    #    一个字形（"mV" 的 V）当成箭头扔掉 → 墨迹中心算成 29.5 而真值是
+    #    45，五个去箭头框集体假挂。判据必须跟着控件实际状态走。
+    if getattr(widget, "_arrows", True):
+        chev_lo = w - int(16 * dpr)      # chevron 墨迹起点再留 2px
+        runs = [r for r in runs if r[1] < chev_lo] or runs[:1]
     return ((runs[0][0] + runs[-1][1] + 1) / 2.0) / dpr
 
 
@@ -3787,6 +3794,11 @@ def check_customization(app: QApplication) -> None:
                     continue
                 _suffix = spec.get("suffix") or ""
                 _label = f"{spec['key']}（suffix={_suffix!r}）"
+                # ⛔ 2026-11-29 第七轮：阈值类数字框已 set_arrows_visible(False)
+                #    （用户图 3「不用后面的上下箭头了」）。去箭头会同时放出
+                #    右侧 ARROW_W(22px) 槽位，宽度需求必须按实际状态算，
+                #    ⛔ 不能写死 _Spin.ARROW_W —— 否则无箭头框被误判"截断单位"。
+                _arrow_w = _Spin.ARROW_W if _w._arrows else 0
                 if not _suffix:
                     assert _w.width() == _compact_w, \
                         (f"无 suffix 的数字框没走窄基准：{_label} "
@@ -3794,7 +3806,7 @@ def check_customization(app: QApplication) -> None:
                     # 最坏文本（最大值，一般是两位）连箭头一起必须放得下
                     _fm = _w.fontMetrics()
                     _need = (_fm.horizontalAdvance(str(spec["maximum"]))
-                             + _Spin.ARROW_W + _Spin.TEXT_MARGIN[0]
+                             + _arrow_w + _Spin.TEXT_MARGIN[0]
                              + _Spin.TEXT_MARGIN[2])
                     assert _need <= _compact_w, \
                         (f"窄基准放不下最坏文本：{_label} 需要 {_need} "
@@ -3806,11 +3818,11 @@ def check_customization(app: QApplication) -> None:
                     _fm = _w.fontMetrics()
                     _need = (_fm.horizontalAdvance(
                                  f"{spec['maximum']}{_suffix}")
-                             + _Spin.ARROW_W + _Spin.TEXT_MARGIN[0]
+                             + _arrow_w + _Spin.TEXT_MARGIN[0]
                              + _Spin.TEXT_MARGIN[2])
                     assert _w.width() >= _need, \
                         (f"带 suffix 的数字框被压窄后截断单位：{_label} "
-                         f"宽 {_w.width()} < 需要 {_need}")
+                         f"宽 {_w.width()} < 需要 {_need}（箭头={_w._arrows}）")
                     assert _w.width() >= _compact_w, \
                         f"带 suffix 的框不该比窄基准还窄：{_label}"
             spin = dialog._custom_widgets["pause_snap_lines"]
