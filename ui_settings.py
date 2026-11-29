@@ -144,6 +144,11 @@ _SLIDER_GAP = 4
 # 于是"行标签→首控件"和"组内小标签→控件"恒等，改一处两处同时生效。
 # ⛔ 别再给二者写两套数字：那正是这轮要修的病根。
 _MERGE_GAP = 10
+# 「数字框 → 它的单位小字」的间距（2026-11-29 第十轮）。
+# ⛔ 与 `_MERGE_GAP` 分开：单位是贴在数字上的**后缀**，不是另一个控件。
+#    用 10 会让「2500 mV」读成「2500    mV」；4 是"贴着但不粘连"的最小可读值
+#    （实测 10.5pt 下 mV 的 m 左缘离框 4px 仍分得清）。
+_UNIT_GAP = 4
 # 面板整体的**兜底下限**（真正的宽度按内容算，见 __init__ 末尾那行）。
 # ⚠️ 不能再往下调：body 的最小宽由"最宽标签 187 + 18 + 最宽字段 362"决定，
 # 把下限设到 body 之下没用（内容仍然要那么宽），只会让面板在窄屏上被裁。
@@ -163,7 +168,13 @@ SEASON_MAX_YEAR = 2030
 # 车辆那一排里的「模组数」框宽：两颗数字（上限 64）+ 内边距。
 # ⚠️ 上限 64 只有两位数的空间，chevron 已隐藏（set_arrows_visible(False)），
 #    框里只有居中的数字 —— 86 对"5"整整空一大截，压到 72 刚好不挤（用户点名"框太大"）。
-MODULE_COUNT_W = 72
+# 2026-11-29 第十轮（用户截图 #1「我觉得设置界面的宽度还能降」）：72 → **56**。
+# ⚠️ 依据：注册表里这个值上限 64（两位），12.5pt 下 "64" 实测 advance=14，
+#    无箭头框的宽度需求 = 14 + 左右内边距 12 + 边框 2 ≈ 28，56 有 28px 富余
+#    （内层编辑框实宽 44，居中摆一个两位数绰绰有余）。
+# ⚠️ 与 SPIN_COMPACT_W(56) 同档不是巧合：两者都是"无箭头 + 最多两位"的短数字框，
+#    同档才能让选车行和下面那些计数框右缘观感一致。
+MODULE_COUNT_W = 56
 # 车辆那一排里的「车号」框宽（可编辑下拉）。2026-11-29 第六轮（G2）新引入。
 #
 # ⛔ 为什么要**定宽**而不是交给 sizeHint：可编辑 QComboBox 的 sizeHint 按
@@ -174,7 +185,11 @@ MODULE_COUNT_W = 72
 # 真实需求 = 车号 3~4 字符（"E74"/"E74A"）+ chrome 42 ≈ 71，取 84 留余量
 # （"（未选择）"这种最长条目在 84 宽下会省略号截断，但它只在没车时才出现，
 #  且完整含义在同一行的 tooltip 和下面的下拉里 —— 用户已知情）。
-_VEHICLE_NUMBER_W = 84
+# 2026-11-29 第十轮（用户截图 #1「我觉得设置界面的宽度还能降」）：84 → **74**。
+# ⚠️ 依据：车号最长 4 字符（"E74A"）advance=29，可编辑下拉 chrome ≈ 45 →
+#    需求 74，正好放下；再窄 "E74A" 会进省略号。
+# ⛔ 别再往下压：它是**可编辑**框，用户要能看清自己打的车号。
+_VEHICLE_NUMBER_W = 74
 # InkButton 的宽度算法（见 ui_controls.InkButton._apply_size_hint）：文字宽 + 44。
 # 这里要"几颗按钮同宽"，就照同一条公式取最大那张 —— 各按自己文字长短长宽的话，
 # 一排放四颗就是四个不同宽度（用户点名的"等宽对齐"就没了）。
@@ -352,25 +367,39 @@ class _ButtonGrid(QWidget):
                 grid.addWidget(self.switches[key],
                                row + index // columns, index % columns)
             row += (len(items) + columns - 1) // columns
-        # 余量**均分给各列**（而不是全丢给末尾空列）。
-        # 2026-11-29 第六轮续：轨道贴右缘后，列宽 = 文字宽 + GAP + 轨道宽时
-        # 文字右缘正好顶到轨道（实测 7 枚开关余量 0，看着粘在一起）。
-        # 让每列都分到 stretch → 每列都比最紧的那枚宽出一点 → 文字与轨道之间
-        # 自然出现间距。⛔ 同时保证同一列的控件**同宽**（QGridLayout 按列宽
-        # 拉满），轨道才对齐 —— 这两个目标靠"每列等 stretch"同时满足。
-        for col in range(columns):
-            grid.setColumnStretch(col, 1)
-        grid.setColumnStretch(columns, 0)
+        # 余量**全部丢给末尾空列**（真实列不吃 stretch），并给每列钉上它
+        # **真正需要的**最小宽。
+        #
+        # ⛔⛔ 2026-11-29 第十轮（用户截图 #4「就算要对齐，这些开关距离字符还是
+        #    有点远了」）：上一轮"每列都吃 stretch"会把列宽拉满可用宽
+        #    （面板 532 时列宽 147），而列内最宽的那颗只要 125 —— 多出的 22px
+        #    全变成「文字 → 轨道」的空白，文字越短越明显
+        #    （实测「显示时间戳」32px、「历史」/「编码」77px、「DLC」81px）。
+        #    现在列宽就是该列的**真实需求**（最宽那颗的 minimumSizeHint +
+        #    COLUMN_SLACK），轨道贴右缘 + 文字右对齐（见 Switch._text_area）
+        #    → 每颗开关的「文字右缘 → 轨道左缘」**恒等于 GAP_PX(10)**，
+        #    与文字长短无关。
+        # ⚠️ 网格本身仍铺满整行（form.addRow 跨列），所以余量必须有去处：
+        #    末尾那个 `columns` 列 stretch=1 把它吃掉，真实列一律 0。
+        self._apply_column_stretch(columns)
 
     def _apply_column_stretch(self, columns: int) -> None:
-        """把余量均分给 ``columns`` 个列（末尾空列不吃余量）。
+        """把真实列钉成"各自需要的宽度"，余量全部让给末尾空列。
 
-        抽成独立方法是为了让"列数没变、只是宽度变了"这条路径也重设 stretch ——
-        ``_relayout`` 在列数相同时会提前返回，光把 stretch 写在它里面会漏掉。
+        抽成独立方法是为了让"列数没变、只是宽度变了"这条路径也重设 ——
+        ``_relayout`` 在列数相同时会提前返回，光把逻辑写在它里面会漏掉。
+
+        ⛔ 2026-11-29 第十轮：这里从"每列等 stretch"改成"真实列全 0 +
+        按需求定最小宽"（见 ``_relayout`` 里那段说明）。列宽一旦被拉满，
+        同列里越短的文字离轨道就越远，正是用户截图 #4 抱怨的病。
+        ⚠️ 末尾那一列（索引 = ``columns``）同时给 stretch=1 和最小宽 0：
+           它是"空列"，专门吃网格铺满整行后剩下的余量。
         """
         grid = self._grid
+        per_col = self._column_widths(columns)
         for col in range(self.MAX_COLUMNS + 1):
-            grid.setColumnStretch(col, 1 if col < columns else 0)
+            grid.setColumnStretch(col, 1 if col == columns else 0)
+            grid.setColumnMinimumWidth(col, per_col.get(col, 0))
 
     def _fit_columns(self, width: int) -> int:
         """在 ``width`` 宽度内最多能完整排下几列（不裁任何开关）。"""
@@ -383,6 +412,29 @@ class _ButtonGrid(QWidget):
             used = demand
         _ = used
         return best
+
+    def _column_widths(self, columns: int) -> dict[int, int]:
+        """每列**真正需要**的宽度 = 该列最宽那颗开关的 minimumSizeHint + SLACK。
+
+        与 ``_column_demand`` 同一套口径（后者只是把它加起来），
+        抽成方法是因为 ``_relayout`` 要按列钉 ``setColumnMinimumWidth``。
+        """
+        widths: dict[int, int] = {}
+        groups = list(self._groups.values())
+        for col in range(columns):
+            widest = 0
+            for items in groups:
+                for index, (key, _label) in enumerate(items):
+                    if index % columns != col:
+                        continue
+                    toggle = self.switches.get(key)
+                    if toggle is not None:
+                        widest = max(widest,
+                                     toggle.minimumSizeHint().width())
+            if widest > 0:
+                widest += self.COLUMN_SLACK
+            widths[col] = widest
+        return widths
 
     def _column_demand(self, columns: int) -> int:
         """``columns`` 列时需要的宽度：每列取最宽开关之和 + 列距。
@@ -3508,17 +3560,22 @@ class SettingsDialog(QDialog):
         # 2026-11-01 两轮点名"mV 的 V 没显示完全"）：固定 100 没把 suffix +
         # 右侧箭头(22) + 行内 textMargins(10+6) 算进去，"4500 mV" 必截。
         # 按实测自动定宽，字体/缩放变了也不会再截。
-        # ⚠️ 这套撑宽只服务于**有 suffix** 的框：无 suffix 的短数字框（0~64，
-        #    最长两位）走 SPIN_COMPACT_W（见下方 setFixedWidth 的分流），
-        #    否则会被 "10000 mV" 撑出来的 140 一起带大（用户 2026-11-27
-        #    「输入框太大了」）。
+        #
+        # ⛔⛔ 2026-11-29 第十轮（用户截图 #3「这些框只用框数字，单位放外面
+        #    不会变了」）：suffix **不再进框**，所以撑宽也只按**数字**算 ——
+        #    以前这里拼 `f"{maximum}{suffix}"`（"10000 mV" 约 95px）把整列
+        #    数字框都撑到 112，而框里其实只剩数字。
+        #    现在框里最多是「10000」这类 5 位（实测 35px）+ 箭头 22 + 边距 12
+        #    ≈ 69 → 落回 SPIN_COLUMN_W(100) 的基准以内，整列不再虚宽。
+        # ⚠️ 单位外置后**框宽不再因单位而变**，这正是用户要的"不会变了"：
+        #    改 mV→℃ 或改上限位数都不再让框本身改宽（数字位数变了仍会撑，
+        #    那是必要的最小需求）。
         _spin_w = SPIN_COLUMN_W
         _spin_fm = QFontMetrics(self.font())
         for spec in specs:
-            if (spec.get("suffix") and spec.get("kind") not in ("bool", "choice")
-                    and spec.get("widget") != "slider"):
-                need = (_spin_fm.horizontalAdvance(
-                            f"{spec['maximum']}{spec['suffix']}")
+            if spec.get("kind") not in ("bool", "choice") \
+                    and spec.get("widget") != "slider":
+                need = (_spin_fm.horizontalAdvance(str(spec["maximum"]))
                         + ChevronSpinBox.ARROW_W
                         + ChevronSpinBox.TEXT_MARGIN[0]
                         + ChevronSpinBox.TEXT_MARGIN[2] + 6)
@@ -3592,28 +3649,51 @@ class SettingsDialog(QDialog):
                     #    改用**同一个宽度来源** _spin_w：只要上面那排数字框因
                     #    字体/缩放变宽变窄，这一支自动跟上，不会再漂移。
                     # ⛔ 别再写死常量（HISTORY_INTERVAL_W 已废弃，见上方注释）。
-                    combo.setFixedWidth(_spin_w)
+                    #
+                    # ⛔⛔ 2026-11-29 第十轮（用户截图 #2「这个十秒的框做成和
+                    #     温度框一样的」）：上一轮虽换成了 _spin_w，但**还差最后一
+                    #     步** —— 温度范围那两个框走的是 `_spin_w_noarrow`
+                    #     （阈值类无 chevron，见 _NO_ARROW_KEYS），比 _spin_w
+                    #     窄 22px；这支下拉用的是 _spin_w，所以仍比温度框宽 22。
+                    #     现在统一到 _spin_w_noarrow 这一档。
+                    # ⚠️ 下拉不需要 chevron 槽位吗？需要 —— 它自己右侧那枚
+                    #    chevron(20) 比数字框的 ARROW_W(22) 窄 2px，
+                    #    所以下面再按"下拉的箭头比数字框窄 2"补回 2px。
+                    combo.setFixedWidth(
+                        _spin_w_noarrow + (ChevronSpinBox.ARROW_W
+                                           - ChevronComboBox.ARROW_W))
                 else:
                     combo.setFixedWidth(COMBO_W)
                 combo.currentIndexChanged.connect(
                     lambda _idx, s=spec, c=combo: self._on_choice_changed(s, c))
-                field = combo
+                # 单位外置（同数字框那一支）：`[下拉][4px][秒]`。
+                # ⚠️ 只有 history_interval 带 suffix，其余下拉走裸控件。
+                if spec.get("suffix"):
+                    field = self._with_unit(combo, spec["suffix"])
+                else:
+                    field = combo
                 widget = combo
                 row_label = self._label(spec["label"])
             else:
                 spin = ChevronSpinBox()
                 spin.setRange(spec["minimum"], spec["maximum"])
                 spin.setValue(int(customization.get(spec["key"])))
-                if spec.get("suffix"):
-                    spin.setSuffix(spec["suffix"])
+                # ⛔⛔ 2026-11-29 第十轮（用户截图 #3「这些框只用框数字，单位
+                #    放外面不会变了」）：**不再 setSuffix**。
+                #    单位挪到框外做一枚独立小标签（见下方 _unit_caption）。
+                #    用户的原话点出两件事：
+                #      · "只用框数字" —— 框里只该有数字；
+                #      · "不会变了" —— 带进框里时，单位宽窄会改变整个框的宽度
+                #        （"2500 mV" 比 "0 ℃" 宽 20px），同列框一窄一宽还对不齐；
+                #        单位独立成标签后框宽只由**数字位数**决定，换单位不再动。
+                # ⚠️ `spec["suffix"]` 仍留在注册表里（存储/滑杆标签/自测都还用），
+                #    只是不再交给 QSpinBox 绘制。
                 if spec["tip"]:
                     spin.setToolTip(spec["tip"])
                 # 一列数字框**共用一个宽度** —— 宽窄不一最显乱（"7" 与
-                # "10000 mV" 各占一块，右边缘参差不齐）。宽度按上面实测的
-                # _spin_w 取，保证最长的 "10000 mV" 连 suffix 一起完整显示。
-                # 无 suffix 的短数字（0~64，最长两位）用窄基准：
-                # "10000 mV" 撑出来的 140 对 "2" 是六成空白（用户 2026-11-27
-                # 「输入框太大了，可以适当缩小」）。
+                # "10000" 各占一块，右边缘参差不齐）。宽度按上面实测的 _spin_w 取。
+                # 无 suffix 的短数字（0~64，最长两位）用窄基准：SPIN_COLUMN_W
+                # 对 "2" 是六成空白（用户 2026-11-27「输入框太大了，可以适当缩小」）。
                 spin.setFixedWidth(_spin_w if spec.get("suffix") else SPIN_COMPACT_W)
                 # 2026-11-29 第七轮（用户图 3「这些不用后面的上下箭头了，
                 # 直接输入框手动输入修改就可以了」）：
@@ -3638,7 +3718,15 @@ class SettingsDialog(QDialog):
                     # 时那一次赋值不该被当成"用户改了"。
                     spin.valueChanged.connect(
                         lambda val, k=spec["key"]: self._on_rows_hint_changed(k, int(val)))
-                field = spin
+                # 单位外置：`[框][4px][mV]` 包成一个子控件当 field 用。
+                # 间距 4 是"贴着框但不粘连"（用户 2026-11-29 第十轮 #3 的同一诉求
+                # 里 #4 也在喊"距离太远"，单位这里就取最小可读值）。
+                # ⚠️ 子容器**只在这个框有 suffix 时**才包 —— 无单位的框保持裸控件，
+                #    免得给它们凭空加一层布局影响既有几何断言。
+                if spec.get("suffix"):
+                    field = self._with_unit(spin, spec["suffix"])
+                else:
+                    field = spin
                 widget = spin
                 row_label = self._label(spec["label"])
             # 记**输入控件本身**（不是包装容器）：custom_values() 要在它身上取值
@@ -3714,9 +3802,16 @@ class SettingsDialog(QDialog):
                 #    把「行标签→首框」顶成 20px（第六轮实测踩过）。
                 if _prefix is not None:
                     _h.addWidget(_small)
+                # ⚠️ 合并行里塞的是**带单位子容器**时，成员之间仍按 _MERGE_GAP
+                #    排列（子容器自己内部再是 4px）—— 于是
+                #    「2500 mV ~ 4500 mV」读作 [框][4][mV][10][~][10][框][4][mV]，
+                #    "~" 贴着两边单位而不是两边数字框，这正是用户要的读法。
                 _h.addWidget(field)
                 # 每个成员都登记：值可以换成组内的那枚小标签，但不能缺 key。
-                self._custom_rows[spec["key"]] = (_small, field)
+                # ⛔ 第二个成员**必须记真控件**（不是单位容器）：自测断言
+                #    `_custom_rows[key][1] is _custom_widgets[key]`，
+                #    而显隐/取值也都作用在真控件上。
+                self._custom_rows[spec["key"]] = (_small, widget)
             else:
                 form.addRow(row_label, field)
                 self._custom_rows[spec["key"]] = (row_label, field)
@@ -5084,6 +5179,37 @@ class SettingsDialog(QDialog):
             label.setAlignment(Qt.AlignmentFlag.AlignLeft
                                | Qt.AlignmentFlag.AlignVCenter)
         return label
+
+    def _with_unit(self, spin: QWidget, unit: str) -> QWidget:
+        """把 ``[数字框][4px][单位小字]`` 包成**一个**字段控件。
+
+        2026-11-29 第十轮（用户截图 #3「这些框只用框数字，单位放外面不会变了」）：
+        单位从此不再进 QSpinBox 的 suffix，而是框外一枚固定小字。好处是三重的 ——
+          · 框里只剩数字，右边缘不因单位长短而参差；
+          · 框宽只由**数字位数**决定，换单位（mV→℃）时框宽一分不变，
+            "不会变了"就是这句；
+          · 单位宽窄不再参与 ``_spin_w`` 的撑宽，整列框可以一次性收窄。
+
+        ⛔ 单位小字用 ``_inline_caption``（10.5pt + groupCaption）——与
+           「年/月/日」「~」同一个层级，不是正文；⛔ 别用 ``_merge_caption``
+           （那是"第二个设置项的名字"用的 12.5pt）。
+        ⛔ 间距 4 而不是 ``_MERGE_GAP(10)``：单位是**贴在数字上的后缀**，
+           不是"另一个控件"。10 会让「2500 mV」读成「2500    mV」。
+        """
+        box = QWidget()
+        row = QHBoxLayout(box)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(_UNIT_GAP)
+        row.addWidget(spin)
+        caption = self._inline_caption(unit)
+        # 单位小字**水平 Fixed**：否则会被字段列的 HBox 抢走余量、把单位推到行尾
+        # （与合并行小标签同一个坑，见 _build_custom_section 里的说明）。
+        caption.setSizePolicy(QSizePolicy.Policy.Fixed,
+                              QSizePolicy.Policy.Preferred)
+        # 竖直居中：单位比框矮，宿主的默认顶端对齐会让它浮在框的上半部分。
+        row.addWidget(caption, 0, Qt.AlignmentFlag.AlignVCenter)
+        row.addStretch(1)
+        return box
 
     def _inline_caption(self, text: str) -> QLabel:
         """行内**辅助小字**（"赛季：" / "年" / "月" / "~"）。

@@ -2485,9 +2485,19 @@ def check_tooltip_and_buttons(app: QApplication) -> None:
             # 点轨道中点必须命中：QCheckBox 的原生命中区域只有 14px 勾选框，
             # 跟自绘的 40px 轨道完全对不上 —— 那时点轨道中段/文字全是"没反应"
             # （用户报"部分拨动开关无法点击或无法切换状态"）。
+            # ⛔⛔ 2026-11-29 第十轮：**不能再用 ``TRACK_W // 2`` 当轨道中点**。
+            #    这区开关已改成「文字在左、轨道贴控件右缘」（用户「这些文字和
+            #    开关位置换一下」+ 第六轮「让按钮对齐」），轨道左缘在
+            #    ``width - TRACK_W`` 附近，控件 x=20 早就落在文字区里了 ——
+            #    旧写法在这片区域恒假挂。判据必须**跟着真实几何走**：
+            #    取 ``_track_rect()`` 的中心。
             for key, toggle in dialog._button_switches.items():
-                assert toggle.hitButton(QPoint(toggle.TRACK_W // 2, toggle.height() // 2)), \
-                    f"{key} 点轨道中点没有命中（hitButton 回归）"
+                _mid = toggle._track_rect().center().toPoint()
+                assert toggle.hitButton(_mid), \
+                    (f"{key} 点轨道中点没有命中（hitButton 回归）："
+                     f"轨道中心={(_mid.x(), _mid.y())} "
+                     f"控件宽={toggle.width()} 轨道左缘="
+                     f"{round(toggle._track_rect().left(), 1)}")
             # 改动3（用户 2026-11-26）：分区标题字号缩小 + 变暗淡。_caption 是
             # 所有分区共用的小标题工厂，钉住它的字号(10.5)和 objectName，
             # 让样式表 @ink_2@ 生效（不再像正文一样又大又亮）。
@@ -3787,12 +3797,19 @@ def check_customization(app: QApplication) -> None:
             for spec in customization.specs():
                 assert spec["key"] in dialog._custom_widgets, \
                     f"设置面板没有为 {spec['key']} 生成控件"
-            # 数字框宽度分两档（用户 2026-11-27「输入框太大了，可以适当缩小」）：
-            # 无 suffix 的短数字（0~64，最长两位）走 SPIN_COMPACT_W；
-            # 有 suffix 的（mV / ℃ / pt / Hz）必须让按实测文本撑宽的那档算，
-            # ⛔ 压窄会截断单位（"10000 mV" 曾截成 "10000 m"）。
+            # 数字框宽度（用户 2026-11-27「输入框太大了，可以适当缩小」，
+            # 2026-11-29 第十轮「这些框只用框数字，单位放外面不会变了」）。
+            # ⛔⛔ 第十轮口径变了，判据必须跟着改，否则会守着旧实现：
+            #    suffix **不再进框**（已删 setSuffix），单位由 ``_with_unit``
+            #    摆到框外做一枚小字。所以：
+            #      · 框宽只需容下 ``str(maximum)`` —— 数字位数是唯一变量；
+            #      · 长度不再随单位变（"不会变了"就是这条），断言必须钉住；
+            #      · 单位**存在**且文字与 suffix 一致（外置不是"删掉"）。
             # ⚠️ 峰值只断言"关系"不写死具体像素：字体/DPI 变了仍成立。
+            from PySide6.QtWidgets import QLabel as _QLabel2
+            import ui_settings as _ui_settings
             from ui_settings import SPIN_COMPACT_W as _compact_w
+            from ui_settings import _UNIT_GAP as _unit_gap
             from ui_controls import ChevronSpinBox as _Spin
             for spec in customization.specs():
                 _w = dialog._custom_widgets.get(spec["key"])
@@ -3801,36 +3818,71 @@ def check_customization(app: QApplication) -> None:
                 _suffix = spec.get("suffix") or ""
                 _label = f"{spec['key']}（suffix={_suffix!r}）"
                 # ⛔ 2026-11-29 第七轮：阈值类数字框已 set_arrows_visible(False)
-                #    （用户图 3「不用后面的上下箭头了」）。去箭头会同时放出
-                #    右侧 ARROW_W(22px) 槽位，宽度需求必须按实际状态算，
-                #    ⛔ 不能写死 _Spin.ARROW_W —— 否则无箭头框被误判"截断单位"。
+                #    （用户图 3「不用后面的上下箭头了」），宽度需求按实际状态算，
+                #    ⛔ 不能写死 _Spin.ARROW_W。
                 _arrow_w = _Spin.ARROW_W if _w._arrows else 0
+                # 框里绝不能有 suffix 残留（第十轮删的就是这个）
+                assert _w.suffix() == "", \
+                    f"{_label} 框内仍带 suffix={_w.suffix()!r}（单位应外置）"
+                # 最坏文本 = 最大值。数字框的宽度需求只由它决定。
+                _fm = _w.fontMetrics()
+                _adv = _fm.horizontalAdvance(str(spec["maximum"]))
+                _need = (_adv + _arrow_w + _Spin.TEXT_MARGIN[0]
+                         + _Spin.TEXT_MARGIN[2])
                 if not _suffix:
                     assert _w.width() == _compact_w, \
                         (f"无 suffix 的数字框没走窄基准：{_label} "
                          f"实际 {_w.width()} / 应为 {_compact_w}")
-                    # 最坏文本（最大值，一般是两位）连箭头一起必须放得下
-                    _fm = _w.fontMetrics()
-                    _need = (_fm.horizontalAdvance(str(spec["maximum"]))
-                             + _arrow_w + _Spin.TEXT_MARGIN[0]
-                             + _Spin.TEXT_MARGIN[2])
                     assert _need <= _compact_w, \
                         (f"窄基准放不下最坏文本：{_label} 需要 {_need} "
                          f"> {_compact_w}；诊断 maximum={spec['maximum']!r} "
                          f"字体={_w.font().family()}/{_w.font().pointSizeF()} "
-                         f"advance={_fm.horizontalAdvance(str(spec['maximum']))}")
+                         f"advance={_adv}")
                 else:
-                    # 带单位的：宽度必须容得下"最大值 + 单位"，否则会截断
-                    _fm = _w.fontMetrics()
-                    _need = (_fm.horizontalAdvance(
-                                 f"{spec['maximum']}{_suffix}")
-                             + _arrow_w + _Spin.TEXT_MARGIN[0]
-                             + _Spin.TEXT_MARGIN[2])
+                    # 带单位的：宽度只需容下**数字**（单位在框外），但要够。
                     assert _w.width() >= _need, \
-                        (f"带 suffix 的数字框被压窄后截断单位：{_label} "
+                        (f"带 suffix 的数字框放不下最大值：{_label} "
                          f"宽 {_w.width()} < 需要 {_need}（箭头={_w._arrows}）")
-                    assert _w.width() >= _compact_w, \
-                        f"带 suffix 的框不该比窄基准还窄：{_label}"
+                    # ⛔ 别再套「不超过 数字需求+12」那类判据 —— 78 不是虚宽，
+                    #    而是 `_spin_w - ARROW_W` 这个**同列公共基准**（100−22）。
+                    #    用户 2026-11-29 截图 #2 原话就是「这个十秒的框做成和
+                    #    温度框一样的」：同列必须**一样宽**，哪怕各自的数字只有
+                    #    两三位的需求。这条由下面的「同宽回归」统一钉住。
+                    # ---- 单位确实在**框外**，且是个 QLabel ----
+                    _holder = _w.parentWidget()
+                    _cap = None
+                    if _holder is not None and _holder is not dialog:
+                        for _c in _holder.findChildren(_QLabel2):
+                            if _c.text().strip() == _suffix.strip():
+                                _cap = _c
+                                break
+                    assert _cap is not None, \
+                        (f"{_label} 框外找不到单位小字 {_suffix.strip()!r}"
+                         f"（_with_unit 没生效或单位丢了）")
+                    assert _cap.width() > 0, f"{_label} 单位小字宽度为 0"
+                    # 单位紧贴数字（_UNIT_GAP=4），不是 _MERGE_GAP=10
+                    assert _unit_gap < _ui_settings._MERGE_GAP, \
+                        "单位间距不该等于合并行成员间距（单位是后缀不是同伴）"
+            # ⛔⛔ 同宽回归（用户 2026-11-29 截图 #2「这个十秒的框做成和温度框
+            #    一样的」）：五只带单位、无箭头的阈值框单位各不相同
+            #    （mV / ℃ 混着），但**框必须一样宽** —— 单位外置的全部意义就在这，
+            #    换单位框不变形。这条是本轮最容易回归的判据。
+            _same = []
+            for _k in ("volt_limit_low", "volt_limit_high", "broken_wire_mv",
+                       "temp_limit_low", "temp_limit_high"):
+                _cw = dialog._custom_widgets.get(_k)
+                if isinstance(_cw, _Spin) and _cw.suffix() == "":
+                    _same.append((_k, _cw.width()))
+            assert len(_same) >= 5, \
+                f"带单位的阈值框少了（应 5 只）：{[k for k, _w in _same]}"
+            _ws = {w for _k, w in _same}
+            assert len(_ws) == 1, \
+                (f"同列带单位的数字框宽度不一致（换单位框就变形）：{_same}")
+            # 且必须刚好是「基准 − 箭头」那一档（无箭头框不该留着箭头槽）
+            _expect = _ui_settings.SPIN_COLUMN_W - _Spin.ARROW_W
+            assert _ws == {_expect}, \
+                (f"无箭头阈值框宽度应统一为 {_expect}（SPIN_COLUMN_W − ARROW_W），"
+                 f"实际 {sorted(_ws)}")
             spin = dialog._custom_widgets["pause_snap_lines"]
             spin.setValue(9)
             changes = dialog.custom_values()
@@ -3970,6 +4022,47 @@ def check_customization(app: QApplication) -> None:
                        - _grid_widget._grid.sizeHint().height()) <= 1, \
                 (f"按钮网格高度 {_grid_widget.height()} ≠ 网格真实需求 "
                  f"{_grid_widget._grid.sizeHint().height()}")
+
+            # 5c) 2026-11-29 第十轮（用户截图 #4「就算要对齐，这些开关距离字符
+            #     还是有点远了」）：轨道贴右缘后，**文字右缘 → 轨道左缘必须恒等于
+            #     ``Switch.GAP_PX``**，与标签长短无关。
+            #     ⛔ 这条是本轮最容易回归的一处：以前文字左对齐、宽度由该列决定，
+            #        实测 32(显示时间戳) / 47 / 62 / 77 / 81(DLC) —— 同一片区域里
+            #        五个间距，用户一眼就看出"远了"。正解是让文字**右对齐**到
+            #        「轨道左缘 − GAP_PX」，同列同宽 → 间距恒定。
+            #     ⚠️ 只量真正的"贴右缘 + 文字在前"态；定制区那些不带文字的开关
+            #        没有这段几何，跳过。
+            from ui_controls import Switch as _SwCls
+            _gap_bad = []
+            for _key, _sw in _grid_widget.switches.items():
+                if not (getattr(_sw, "_text_first", False)
+                        and getattr(_sw, "_track_right", False)):
+                    continue
+                if not _sw.text() or _sw.width() <= 0:
+                    continue
+                _tr = _sw._track_rect()
+                _tl, _av = _sw._text_area(_tr)
+                if _av <= 0:
+                    continue      # 该列窄到放不下文字，由 sizeHint 保底
+                _text_right = _tl + _av
+                _gap = _tr.left() - _text_right
+                if abs(_gap - _sw.GAP_PX) > 1.0:
+                    _gap_bad.append((_key, round(_gap, 1)))
+            assert not _gap_bad, \
+                ("这些开关的文字离轨道不是 GAP_PX（用户「距离字符还是有点远」）："
+                 f"{_gap_bad}（应恒为 {_SwCls.GAP_PX}）")
+            # 且文字右缘不能越过轨道左缘（右对齐实现错位时最先坏的就是这条）
+            for _key, _sw in _grid_widget.switches.items():
+                if not (getattr(_sw, "_text_first", False)
+                        and getattr(_sw, "_track_right", False)):
+                    continue
+                if not _sw.text() or _sw.width() <= 0:
+                    continue
+                _tr = _sw._track_rect()
+                _tl, _av = _sw._text_area(_tr)
+                assert _av <= 0 or _tl + _av <= _tr.left() + 0.5, \
+                    (f"{_key} 的文字压到了轨道上：文字右缘 "
+                     f"{round(_tl + _av, 1)} > 轨道左缘 {round(_tr.left(), 1)}")
 
             # ---- 6) 本轮的用户要求：字段对齐 / 输入框内文字上下留白一致 /
             #         滚轮不许改数字 ----
@@ -4287,6 +4380,20 @@ def check_customization(app: QApplication) -> None:
                         _target = (1.0 + (_w.width() - _CHEV)) / 2.0
                     else:
                         _target = _w.width() / 2.0
+                    # ⛔ 2026-11-29 第十轮：**文字装不下时允许退回左对齐**，
+                    #    此时"居中"这条判据不适用（见 ui_controls._place_editable
+                    #    末尾那段：need > want_w-4 就 AlignLeft + 光标归零，
+                    #    为的是窄框里至少还能看到开头，而不是首尾同时被裁）。
+                    #    本轮把车号框 84 → 74 后，它的占位文字「未选择」（3 个
+                    #    全角字）advance 约 49 > want_w-4=43，正是落在这条上 ——
+                    #    量出来 26.2 是**正确的左对齐**，不是"没居中"。
+                    #    ⛔ 别为了让它变绿而放宽容差或改回 84：用户要的就是窄。
+                    _need_txt = _w.fontMetrics().horizontalAdvance(
+                        _w.currentText() if hasattr(_w, "currentText") else "")
+                    _unit_w = (_w.width() - getattr(_w, "ARROW_W", 0)
+                               - getattr(_w, "EDIT_TARGET_X", 0))
+                    if _need_txt > _unit_w - 4:
+                        continue          # 装不下 → 已按设计退回左对齐，跳过
                     if abs(_c - _target) > 2.5:
                         _bad.append((_nm, round(_c, 1), round(_target, 1)))
                 assert not _bad, \

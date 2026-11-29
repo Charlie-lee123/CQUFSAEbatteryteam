@@ -79,15 +79,22 @@ def register_slider(key: str, label: str, default: int, minimum: int,
           "preview": preview, "maximum_fn": maximum_fn})
 
 
-def register_choice(key: str, label: str, default: str, options, tip: str = "") -> None:
+def register_choice(key: str, label: str, default: str, options, tip: str = "",
+                    suffix: str = "") -> None:
     """注册一个**枚举**型定制配置（设置面板里是一个下拉框，二选一起步）。
 
     ``options``：``((显示名, 存储值), ...)``。存储值必须是字符串 —— 它进 QSettings
     之后要能原样读回来（见 ``get`` 的归一：不在 options 里的值一律退回默认）。
     取值类型与其它类型一样走 ``get``/``set``，所以面板/主窗口都无需为它分情况。
+
+    ``suffix``：单位（2026-11-29 第十轮新增）。与 ``register_int`` 同一个口径 ——
+    **不画进框里**，由面板摆到框外做一枚小字（见 ui_settings._with_unit）。
+    给「历史采样间隔」用：选项文案是纯数字（"10"/"300"），"秒"由框外那枚
+    标签说一次 —— 省下每个选项重复的 20px，也让框和上面的温度框一样窄。
     """
     _add({"key": key, "kind": "choice", "label": label,
-          "default": default, "options": tuple(options), "tip": tip})
+          "default": default, "options": tuple(options), "tip": tip,
+          "suffix": suffix})
 
 
 def specs() -> tuple[dict, ...]:
@@ -422,7 +429,16 @@ register_choice("history_interval", "历史采样间隔", "10",
                 #    「这个太长太宽了」）。⛔ 别指望 QComboBox.setMaxVisibleItems：
                 #    本机 Qt 6.12 + Fusion 下它对原生和自绘下拉**都不生效**。
                 #    真正的封顶在 ui_controls._cap_popup_height（8 行 + 滚动条）。
-                tuple((f"{sec} 秒", str(sec)) for sec in range(10, 301, 10)),
+                #
+                # ⛔ 2026-11-29 第十轮（用户截图 #2「这个十秒的框做成和温度框
+                #    一样的」）：条目文案从「10 秒」改成**纯数字**，「秒」由框外
+                #    那枚单位小字说一次（suffix=" 秒"，见下方）。
+                #    理由与 #3 同源：单位进框就会把框撑宽 —— "300 秒" 比 "0 ℃"
+                #    宽 20px，而这支下拉就排在温度范围正下方，一宽一窄非常扎眼。
+                # ⛔ 存储值仍是字符串数字（"10"/"300"），别顺手改成 "10 秒"：
+                #    main_window 里 `int(customization.get(...))` 直接转 int。
+                tuple((str(sec), str(sec)) for sec in range(10, 301, 10)),
+                suffix=" 秒",
                 tip="历史数据（永不删除）按此间隔采样一次；近期数据每个时间戳都记")
 
 

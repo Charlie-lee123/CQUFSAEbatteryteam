@@ -21,8 +21,9 @@ from PySide6.QtGui import (
     QColor, QFontMetrics, QFontMetricsF, QImage, QPainter, QPainterPath, QPen,
 )
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy,
-    QSlider, QSpinBox, QStyle, QStyledItemDelegate, QWidget,
+    QAbstractSpinBox, QCheckBox, QComboBox, QHBoxLayout, QLabel, QLineEdit,
+    QPushButton, QSizePolicy, QSlider, QSpinBox, QStyle, QStyledItemDelegate,
+    QWidget,
 )
 
 from ui_anim import (STANDARD, Tween, in_out_quint, linear, out_cubic, out_expo,
@@ -800,6 +801,39 @@ class Switch(QCheckBox):
             return 0
         return QFontMetrics(self.font()).horizontalAdvance(self.text())
 
+    def _text_left(self, track: QRectF) -> float:
+        """文字该从哪儿起笔（**右对齐到轨道左缘那 10px 间隙**，贴右缘态专用）。
+
+        2026-11-29 第十轮（用户截图 #4「就算要对齐，这些开关距离字符还是有点
+        远了」）：`set_track_right(True)` 解决了"同列轨道对齐"，但代价暴露了
+        —— 网格把每列控件拉成同宽（实测面板宽 532 时列宽 147），轨道贴右缘、
+        文字仍然**左对齐**，于是文字右缘到轨道左缘的距离 = 列宽 − 文字宽 − 轨道宽，
+        实测 32~81px（"显示时间戳"32、"历史"77、"DLC"81）。用户说的"远"就是这个。
+
+        ⛔ 别再靠调 GAP_PX 或列宽去压：GAP 是最紧那一枚的间隙（32px 的组成里
+           只占 10），再压会让最紧的那枚文字**贴到轨道上**；列宽也不能跟着
+           最宽文字走 —— 那会让"轨道对齐"重新散开（第六轮的病）。
+        正解是让文字区**右对齐**：同列控件同宽 → 轨道位置恒定 → 文字右缘
+           恒定 → 每颗开关的"文字右缘 → 轨道左缘"**全都等于 GAP_PX**，
+           而文字左缘随各自长度参差（左缘不齐本来就看不出，行标签才是对齐基准）。
+        """
+        if not self._text_first:
+            return 0.0
+        return max(0.0, track.left() - self.GAP_PX - self._text_w())
+
+    def _text_area(self, track: QRectF) -> tuple[float, float]:
+        """贴右缘态下文字的 ``(起笔 x, 可用宽)`` —— 绘制与命中**共用这一处**。
+
+        正常情况下可用宽 = 文字自然宽（右对齐到轨道左缘那 10px 处）。
+        控件窄到连这个都放不下时，起笔退回 0、可用宽 = 轨道左缘 − GAP，
+        由 ``_display_text`` 用省略号收尾（⛔ 别硬画然后被 painter 裁掉半个字）。
+        """
+        avail = max(0.0, track.left() - self.GAP_PX)
+        natural = float(self._text_w())
+        if natural <= avail:
+            return avail - natural, natural
+        return 0.0, avail
+
     def _display_text(self, avail: float) -> str:
         """按可用宽度决定实际画什么文字（放不下就用省略号）。
 
@@ -863,10 +897,13 @@ class Switch(QCheckBox):
             # 文字区矩形跟着 `_text_first` / `_track_right` 换边
             # ⛔ 必须与 paintEvent 同一套几何：贴右缘时文字区 = 左缘到轨道左缘；
             #    否则会出现"看得见（绘制按轨道右缘起算）点不到（命中区算在别处）"。
+            # ⚠️ 2026-11-29 第十轮：贴右缘态的文字**右对齐**（见 _text_left），
+            #    命中区也跟着只盖那一段真实文字，别把左侧空白也当热区 ——
+            #    否则"停在开关同一高度随便点一下也切换"的老毛病从左边回来。
             if self._text_first:
-                text_right = track.left() - self.GAP_PX
-                text_rect = QRectF(0.0, 0.0, max(0.0, text_right),
-                                   float(self.height()))
+                _tl, _av = self._text_area(track)
+                text_rect = QRectF(max(0.0, _tl - 4.0), 0.0,
+                                   _av + 8.0, float(self.height()))
             else:
                 text_rect = QRectF(track.right() + self.GAP_PX, 0.0,
                                    self.width() - track.right() - self.GAP_PX,
@@ -947,9 +984,15 @@ class Switch(QCheckBox):
             painter.setFont(self.font())
             if self._text_first:
                 # 贴右缘时文字区 = 左缘 → 轨道左缘（与 hitButton 同一套几何）
-                text_rect = QRectF(0.0, 0.0,
-                                   max(0.0, track.left() - self.GAP_PX),
-                                   float(self.height()))
+                # ⚠️ 2026-11-29 第十轮：`_track_right` 时文字**右对齐**，
+                #    起笔位置由 _text_left 算（见那边的说明）。命中区同步。
+                if self._track_right:
+                    _tl, _av = self._text_area(track)
+                    text_rect = QRectF(_tl, 0.0, _av, float(self.height()))
+                else:
+                    text_rect = QRectF(0.0, 0.0,
+                                       max(0.0, track.left() - self.GAP_PX),
+                                       float(self.height()))
             else:
                 text_rect = QRectF(track.right() + self.GAP_PX, 0.0,
                                    self.width() - track.right() - self.GAP_PX,
@@ -2000,18 +2043,22 @@ class ChevronSpinBox(QSpinBox):
         「赛季」「模组数」这类**只许手动输入**的框不要箭头（用户 2026-10-23
         点名）—— 箭头暗示"能点着调"，而这两个值调一下就是一套电池箱结构。
         只影响绘制：步进（键盘上下键）仍然可用，数值语义不变。
+
+        ⛔⛔ 2026-11-29 第十轮：除了不画，还要 **``setButtonSymbols(NoButtons)``**
+        把原生按钮真的去掉。光靠"不画"不够 —— QSS 的
+        ``QSpinBox::up-button/down-button`` 仍在右侧占 22px，且 Fusion 还会给
+        那片区域描一道分界（用户截图里数字右边多出来的那个 ⌄ 和竖线就是它）。
+        切到 NoButtons 后 Qt 自己就不再给按钮留位置，编辑框直接铺满，
+        所以 ``_place_edit`` 里的 ``inset`` 也跟着不再需要让位。
+        ⚠️ 切回 ``True`` 时要恢复 ``UpDownArrows``，否则箭头再也画不出来。
         """
         if bool(visible) != self._arrows:
             self._arrows = bool(visible)
             if self._edit is None:
                 self._edit = self.findChild(QLineEdit)
-            # ⛔ 只关绘制不够：Qt 内部布局仍给（已隐藏的）上下按钮**保留 22px**，
-            #    行内编辑框被压窄且靠左 —— 文字的"居中"是在编辑框里居中，
-            #    对整个框来说就是左偏 11px（用户 2026-10-23 截图）。
-            #    横向由 _place_edit 接管（见下）；边距也改成对称，AlignHCenter
-            #    才是真居中。
-            # ⚠️ 2026-11-29 起左右统一用 TEXT_MARGIN（6/6 本来已对称），
-            #    这里不再改写 8/8 —— 两套边距并存只会让居中的中心差 2px。
+            self.setButtonSymbols(
+                QAbstractSpinBox.ButtonSymbols.UpDownArrows if self._arrows
+                else QAbstractSpinBox.ButtonSymbols.NoButtons)
             if self._edit is not None:
                 self._edit.setTextMargins(*self.TEXT_MARGIN)
             self._place_edit()
@@ -2096,10 +2143,11 @@ class ChevronSpinBox(QSpinBox):
             want_y = max(0, min(self.height() - self._edit.height(), want_y))
             # 箭头占右侧 ARROW_W：有箭头时编辑框右端让开，否则 suffix（如 " mV"）
             # 会被画在箭头下面截掉（用户 2026-11-01 报 "mV 没显示完全"）。
-            # 无箭头则铺满整框。
-            # ⚠️ 2026-11-29 居中后这条**同时决定居中域**：编辑框铺到哪，居中就
-            #    以哪个矩形为准。所以有箭头时 inseten 必须精确等于 ARROW_W，
-            #    不能"差不多"—— 差 1px 墨迹中心就偏 0.5px。
+            #
+            # ⚠️ 2026-11-29 第十轮：``set_arrows_visible(False)`` 现在会真的
+            #    ``setButtonSymbols(NoButtons)``（见那边的说明），Qt 不再给按钮
+            #    留位置，所以无箭头时 inset 必须是 0、编辑框铺满整框 ——
+            #    否则文字会整体左偏 11px（"数字看着不居中"）。
             inset = self.ARROW_W if self._arrows else 0
             want = QRect(0, want_y, self.width() - inset, self._edit.height())
             if self._edit.geometry() != want:
@@ -2123,6 +2171,9 @@ class ChevronSpinBox(QSpinBox):
             # 得中心 = edit_w/2 + s ⇒ 一个 s 正好搬一个像素，别写成 2s。
             # ⛔ 不能改成"编辑框直接摆在目标 x 上"：编辑框右缘一越过
             #    width-ARROW_W 就把自绘的 chevron 盖掉了。
+            # ⚠️ 2026-11-29 第十轮：条件保留 `and self._arrows` —— 无箭头时原生按钮
+            #    已被真正移除（ButtonSymbols=NoButtons），编辑框铺满整框、
+            #    "到左边框与到箭头等距"这个口径不适用，直接 AlignCenter 即可。
             if self._center_text and self._arrows:
                 edit_w = self.width() - self.ARROW_W
                 text_w = self._edit.fontMetrics().horizontalAdvance(
