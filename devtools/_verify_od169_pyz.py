@@ -44,9 +44,7 @@ r"""od169 字节码验签：值框居中改为「字符中央到左边框与到�
 """
 from __future__ import annotations
 
-import os
 import sys
-import tempfile
 import types
 from pathlib import Path
 
@@ -228,11 +226,6 @@ def main() -> int:
         #    它是 tightBoundingRect + ascent。别判错方向。
         check("[3d] _place_edit 仍按 tightBoundingRect 摆垂直",
               "tightBoundingRect" in names and "ascent" in names)
-        # ⛔ ②的写法：ARROW_W // 2 作为位移上限，本轮已删
-        src_has_arrow_half = False
-        for c in walk(m):
-            if "ARROW_W" in c.co_names and "round" not in c.co_names:
-                pass
         # ⚠️ ARROW_W 本身仍在（编辑框让开箭头要它），关键是**位移量**不再由它推。
         #    判据：CHEVRON_INK_INSET 出现（新位移依据） + 三者同时存在
         #    （ARROW_W / CHEVRON_INK_INSET / QMargins），说明"让开用的 ARROW_W"
@@ -254,7 +247,6 @@ def main() -> int:
               _half, f"co_consts 里有 0.5={_half}")
 
     # ---- [5] 三条路径骨架还在 ----
-    mc = class_consts(uc, "ChevronComboBox")
     ms = class_consts(uc, "ChevronSpinBox")
     for cls, want in WANT_CONSTS.items():
         got = class_consts(uc, cls)
