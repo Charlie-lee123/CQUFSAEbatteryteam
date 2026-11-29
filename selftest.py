@@ -2556,12 +2556,14 @@ def check_tooltip_and_buttons(app: QApplication) -> None:
                 f"分区标题上边距不是 6: {cap.contentsMargins().top()}"
             from ui_controls import ChevronSpinBox as _Spin
             # 合并行成员**显式写死**（2026-11-27 三轮：时间戳行 3 → 4 枚、
-            # 新增「启动时最大化」2 枚）。⛔ 别改成读 `_MERGE_GROUPS` 来自动跟随：
+            # 新增「启动时最大化」2 枚；2026-11-29 用户「这个还是单独一行吧」
+            # 又把 clock_show_date 拆回去 → 时间戳行回到 3 枚）。
+            # ⛔ 别改成读 `_MERGE_GROUPS` 来自动跟随：
             # 那样"有人把合并行拆散"也会静默通过（每行只剩 1 枚、数量自洽），
             # 回归保护就没了。写死的代价只是改布局时要同步这里一行。
             _merged = (
                 ("时间戳显示", ("stamp_show_year", "stamp_show_month",
-                             "stamp_show_day", "clock_show_date"), Switch),
+                             "stamp_show_day"), Switch),
                 ("启动时最大化", ("startup_maximized", "maximize_keep_taskbar"), Switch),
                 ("电压范围", ("volt_limit_low", "volt_limit_high"), _Spin),
                 ("温度范围", ("temp_limit_low", "temp_limit_high"), _Spin),
@@ -3529,15 +3531,14 @@ def check_customization(app: QApplication) -> None:
         finally:
             _dlg.close()
 
-        # ---- 0c) 串口配置栏四行参数的文字中心要对齐（2026-11-25 用户点名居中）----
-        # 旧版这里钉"文字左端对齐"；用户改成"框里的字居中"后，7 个配置 combo
-        # 都打了 setCenterText(True)：不可编辑框走计算 padding-left。
-        # ⛔⛔ **可编辑框不参与居中**（用户 2026-11-29 第三轮「居中不包括这个」
-        #    → 拍板「所有可打字框都不居中」）：``cmb_baud`` / ``cmb_rx_lines``
-        #    都是可编辑的（能直接敲波特率、敲保留行数），它们必须**左对齐**
-        #    —— 删空时框里只剩一个 chevron，打字时字符从光标两侧长、居中会
-        #    逐字乱跳。判据因此拆成两半：可编辑框断"墨迹贴着左内边距"，
-        #    不可编辑框断"墨迹落在整框中线"。
+        # ---- 0c) 串口配置栏几行参数的文字中心要对齐（2026-11-25 用户点名居中）----
+        # 用户改成"框里的字居中"后，配置 combo 都打了 setCenterText(True)：
+        # 不可编辑框走计算 padding-left，可编辑框走"编辑框撑满 + AlignHCenter"。
+        # ⛔⛔ 2026-11-29 第五轮（用户四张截图「怎么有的地方没有改到」）：
+        #    **可编辑框也居中**（``cmb_baud`` / ``cmb_rx_lines`` 都能直接打字）。
+        #    上一轮"所有可打字框都不居中"的拍板已被用户推翻 —— 那几只左对齐的框
+        #    和上下排居中的框并排，看着就是没改到。两条路径的居中准绳恒等
+        #    （可编辑域中心 (w-13)/2 == (1+w-14)/2），所以下面**一个判据扫全部**。
         # 编辑框位置只在 Move/Resize 时纠，先主动 _place_edit() 一次。
         if sys.platform == "win32" and \
                 os.environ.get("QT_QPA_PLATFORM") != "offscreen":
@@ -3559,29 +3560,17 @@ def check_customization(app: QApplication) -> None:
             # 目标中心 = (左内缘 1 + 箭头墨迹左缘 (w-14)) / 2。
             # ⚠️ 无箭头的框（模组数）没有这个中线，仍是整框 width/2。
             # 字形左右墨迹不完全对称，留 4px 容差（真机实测都落在 ±2.5 内）。
-            # ⚠️ 可编辑框跳过这条，单独断"左对齐"（见上一条注释）。
             from ui_controls import CHEVRON_INK_INSET as _CHEV
             _bad = []
             for _ctl, _c in zip(_form_ctls, _centers):
-                if _ctl.isEditable():
-                    # 左对齐：墨迹起点应落在 ``EDIT_TARGET_X(7) + 行盒内移(≈2)``
-                    # = 9px 附近。这里量的是**中心**，所以换算成"中心 − 半个
-                    # 字宽"来比；字宽用控件自己的度量取，容差 4px 兜 side bearing。
-                    _tw = _ctl.fontMetrics().horizontalAdvance(_ctl.currentText())
-                    _left = _c - _tw / 2.0
-                    if abs(_left - 9.0) > 4.0:
-                        _bad.append(("editable-left", _ctl.currentText(),
-                                     round(_left, 1)))
-                    continue
                 if getattr(_ctl, "_arrows", True):
                     _tgt = (1.0 + (_ctl.width() - _CHEV)) / 2.0
                 else:
                     _tgt = _ctl.width() / 2.0
                 if abs(_c - _tgt) > 4:
-                    _bad.append(("not-centered", round(_c, 1), round(_tgt, 1)))
+                    _bad.append((_ctl.currentText(), round(_c, 1), round(_tgt, 1)))
             assert not _bad, \
-                (f"串口配置栏的文字位置不对（可编辑框该左对齐、"
-                 f"不可编辑框该在「左内缘↔箭头墨迹」的中线）：centers="
+                (f"串口配置栏的文字不在「左内缘↔箭头墨迹」的中线上：centers="
                  f"{[round(v, 1) for v in _centers]} bad={_bad}")
 
         # （"点行标签不该切换开关"的回归放在 3) 段的开关循环里，与"按下即翻转"
@@ -4181,15 +4170,6 @@ def check_customization(app: QApplication) -> None:
                         _center_boxes.append((_attr, _w))
                 _bad = []
                 for _nm, _w in _center_boxes:
-                    if getattr(_w, "_two_line", False):
-                        continue
-                    # ⛔⛔ 可编辑框（能直接打字的）**不参与居中**（用户 2026-11-29
-                    #    第三轮「居中不包括这个」→ 拍板「所有可打字框都不居中」）：
-                    #    车号 / 波特率 / 保留行数 删空时只剩一个 chevron，打字时
-                    #    字符从光标两侧长、居中会逐字乱跳。它们左对齐是对的，
-                    #    别在这里断言居中（否则假挂）。
-                    if _w.isEditable() if hasattr(_w, "isEditable") else False:
-                        continue
                     if hasattr(_w, "_place_edit"):
                         _w._place_edit()
                     app.processEvents()
@@ -4204,6 +4184,11 @@ def check_customization(app: QApplication) -> None:
                     #         偏右约 6.5px（正是用户这次指的"还是不等"）。
                     #    目标中心 = (左内缘 1 + 箭头墨迹左缘 (w-14)) / 2。
                     #    无箭头的框（模组数，_arrows=False）没有箭头，仍是整框中线。
+                    # ⚠️ 2026-11-29 第五轮：**可编辑框（车号）也走这条判据**。
+                    #    它内部是"编辑框撑满内容区 + AlignHCenter"，居中域中心
+                    #    (w-13)/2 与上式恒等，所以同一个目标就对得上。上一轮那句
+                    #    "可编辑框不参与、跳过不判"已作废 —— 别再恢复成 continue，
+                    #    否则车号框又会出现"没改到"的那种偏差而不被发现。
                     from ui_controls import CHEVRON_INK_INSET as _CHEV
                     if getattr(_w, "_arrows", True):
                         _target = (1.0 + (_w.width() - _CHEV)) / 2.0

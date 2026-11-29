@@ -1625,13 +1625,11 @@ class SettingsDialog(QDialog):
             "pad_zero",              # 显示补零
             "rx_font_size",          # 接收区字体大小（带预览行）
             "stamp_show_year", "stamp_show_month", "stamp_show_day",
-            # ⚠️ 顺序依赖（2026-11-27「时钟显示年月日和时间戳显示并成一排」）：
-            #    clock_show_date 必须排在 stamp_show_year **之后** —— 前者没有
-            #    自己的行容器，靠 _merge_owner 路由到 stamp_show_year 那一行，
-            #    迭代到它时容器已经被创建好（见 _build_custom_section 的合并
-            #    分支）。若把本行调换到 stamp_show_year 之前，`_merge_layouts`
-            #    里还没有 owner 条目 → KeyError。
-            "clock_show_date",        # 时钟显示年月日（并入「时间戳显示」那一行）
+            # 2026-11-29 用户「这个还是单独一行吧」：clock_show_date 退回**独立
+            # 成行**，不再并进「时间戳显示」那一排（2026-11-27 曾并入）。
+            # ⚠️ 顺序仍保持在 stamp_show_* 之后：它与时间戳是同一件事的两面，
+            #    挨着排读起来顺；但它现在不是任何合并组的成员，位置自由。
+            "clock_show_date",        # 时钟显示年月日（独立一行）
             "pause_snap_lines", "pause_snap_lines_max",   # 暂停定位行数
             "highlight_errors",       # 高亮异常数据
         )),
@@ -1666,15 +1664,13 @@ class SettingsDialog(QDialog):
     # 除了 volt_limit_low —— 它本来就是「数据判读」组首行，合并后组标题位置不变。
     _MERGE_GROUPS: dict[str, tuple[str, tuple[str, ...]]] = {
         # 2026-11-27 三轮：用户「时钟显示年月日和「时间戳显示」并成一排」——
-        # 四个开关同属"时间戳/时钟显示什么"，合成一行（clock_show_date **加在
-        # 最后**，保持"年月日在前"的语义）。行标签仍是「时间戳显示」，第 4 个
-        # 开关靠小字「时钟带日期」区分（否则"日/时钟"两个开关看着分不清）。
-        # ⚠️ _CUSTOM_GROUPS 里 clock_show_date 的 key **不删**：ordered_keys
-        #    与 _caption_before 兜底都按它算；合并后它走 else 分支塞进已有容器，
-        #    自然不再占一行。⚠️ 它必须排在 stamp_show_year 之后（见组内注释）。
+        # 三个开关同属"时间戳显示什么"，合成一行。
+        # ⚠️ 2026-11-29 用户「这个还是单独一行吧」：原本并列第 4 枚的
+        #    clock_show_date 已**拆出去独立成行**（四枚挤一排太密，且它管的是
+        #    右上角实时时钟、和时间戳不是同一件事）。别再并回来。
         "stamp_show_year": ("时间戳显示",
                             ("stamp_show_year", "stamp_show_month",
-                             "stamp_show_day", "clock_show_date")),
+                             "stamp_show_day")),
         "volt_limit_low": ("电压范围", ("volt_limit_low", "volt_limit_high")),
         "temp_limit_low": ("温度范围", ("temp_limit_low", "temp_limit_high")),
         # 2026-11-27 二轮（用户 5 张截图点名「这些都可以把两行弄在一行」）：
@@ -1708,14 +1704,14 @@ class SettingsDialog(QDialog):
     })
     # 2026-11-28「就一排分为两个部分，两个部分中间间距合适，占满一排」：
     # 这些合并行在**成员中点**再插一个 stretch，与末尾那个对半分余量 ——
-    # 两成员组变成左右两半，四成员组（时间戳）按 2+2 分。
+    # 两成员组变成左右两半，三成员组（时间戳：年/月/日）按 1+2 分。
     # ⛔ 电压/温度范围（中间是 "~"）不在其中，它们本来就该紧凑；
     #    主题/材质、电压/温度行数两行提前生成，各自在生成处插了中间 stretch。
     _SPLIT_MERGE_OWNERS: frozenset[str] = frozenset({
         "stamp_show_year", "pause_snap_lines", "soc_source", "startup_maximized",
     })
 
-    # 合并行里各控件前面的小字：四个开关要「年 / 月 / 日 / 时钟带日期」；两个范围只在
+    # 合并行里各控件前面的小字：三个开关要「年 / 月 / 日」；两个范围只在
     # 第二个框前放「~」；SOC 那两只只在第二个框前放「总电压来源」；最大化那一行
     # 第二只开关前放「最大化时保留任务栏」。没登记的成员用原来的行标签做 _custom_rows
     # 的书签（不上屏）。
@@ -1723,10 +1719,9 @@ class SettingsDialog(QDialog):
         "stamp_show_year": "年",
         "stamp_show_month": "月",
         "stamp_show_day": "日",
-        # 行标签是「时间戳显示」，四个成员只靠字形区分会很挤 —— 加「时钟带日期」
-        # 明示这一枚控制的是右上角实时时钟是否带日期（2026-11-28 用户「时钟是
-        # 什么意思啊」：原先只写「时钟」，和数据时间戳的"日"混淆了）。
-        "clock_show_date": "时钟带日期",
+        # ⚠️ clock_show_date 已于 2026-11-29 拆回独立成行（用户「这个还是单独
+        #    一行吧」），它现在**不是**合并组成员，不再需要「时钟带日期」这个
+        #    区分用小字 —— 独立行的行标签就是注册表里的「时钟显示年月日」。
         "volt_limit_high": "~",
         "temp_limit_high": "~",
         "pause_snap_lines_max": "行数（最大化）",
@@ -3775,17 +3770,17 @@ class SettingsDialog(QDialog):
           · ``ChevronComboBox``（不可编辑）—— 文字由 QStyleSheetStyle 画，
             QSS 的 ``text-align`` 在 Qt 6.12+Fusion 下完全无效，只能算一条
             ``padding-left``（见 ui_controls._fit_text_vertical）；
+          · ``ChevronComboBox``（可编辑：车号）—— 文字在内部 QLineEdit 里，
+            把编辑框撑满内容区后吃原生 AlignHCenter（见 _place_editable）；
           · ``ChevronSpinBox`` —— 文字在内部 QLineEdit，吃原生 setAlignment；
           · ``countEdit``（电芯个数/温度采集个数）—— 本来就是居中的
             （见 _build_module_row），重复设不会出错但没必要。
 
-        ⛔⛔ **可编辑框（能直接打字的）不参与居中**（用户 2026-11-29 第三轮
-            「居中不包括这个」，随后拍板「所有可打字框都不居中」）：
-            车号 / 波特率 / 保留行数 这类框删空时只剩一个 chevron，看着像空框；
-            打字时字符从光标两侧长，居中会让整行逐字乱跳。排除动作在
-            ``ChevronComboBox.setCenterText`` 内部完成（见到 ``isEditable()``
-            就把 ``_center_text`` 强制 False），所以这里**不必**逐个判断 ——
-            新加的可编辑框自动跟着不居中。
+        ⛔ **可编辑框也居中**（2026-11-29 第五轮，用户四张截图「怎么有的地方
+            没有改到」）。上一轮"所有可打字框都不居中"的拍板已被推翻 ——
+            那几只左对齐的框和上下排居中的框并排，看着就是没改到。两条路径
+            的居中准绳由 ``ui_controls`` 保证恒等（可编辑域中心 ``(w-13)/2``
+            == 不可编辑准绳 ``(1+w-14)/2``），这里无差别扫全部值框即可。
         """
         from ui_controls import ChevronComboBox as _CB
         from ui_controls import ChevronSpinBox as _SB
@@ -3797,10 +3792,6 @@ class SettingsDialog(QDialog):
                 return
             seen.add(id(widget))
             if isinstance(widget, (_CB, _SB)) and hasattr(widget, "setCenterText"):
-                # ⚠️ 两行显示的串口框不在本类里（那是主窗口的），这里不用担心；
-                #    真要出现，_two_line 下也不该居中 —— 多行左对齐才读得下去。
-                if getattr(widget, "_two_line", False):
-                    return
                 widget.setCenterText(True)
 
         # 1) 注册表生成的定制项（soc_source / volt_source / history_interval /

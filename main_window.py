@@ -1704,6 +1704,18 @@ class MainWindow(QMainWindow):
 
         self._config_card = self._new_card("串口配置")
         self._config_card.setFixedWidth(310)
+        # ⚠️ 垂直尺寸策略**保持默认的 Preferred**（2026-11-29 定稿）。
+        #
+        # 中途曾因为「配置卡被压扁、内容横向溢出到接收区上方、电源开关点不动」
+        # 把这里改成 MinimumExpanding。诊断到根因后**已撤回**：
+        # 那次重叠的真凶根本不在尺寸策略，而在分屏判定把普通窗口误认成分屏
+        # （见 _apply_snap_zoom 的 ``oversize`` 说明）—— 窗口被判定成分屏后
+        # 走 Snap 路径重排，卡片才被压成 868。判定修好之后，默认策略下
+        # 配置卡的自然高 711 能正常顶起窗口最小高（965），四种窗口尺寸实测
+        # 都不重叠（``_check/q12.py``）。
+        # ⛔ 别再往这里加 SizePolicy 补丁：MinimumExpanding 会把「全屏展开与
+        #    复制全部」用例弄得时序敏感（基线 3/3 PASS → 2 FAIL），
+        #    而它修的只是一个已经被更底层修掉的症状。
         # 「定宽容器 + 卡片裁切」—— 卡内表单在转场里**一帧都不重排**。
         #
         # 原先直接把表单布局交给 card.body（addLayout）：卡一窄，QVBoxLayout 就按
@@ -2241,11 +2253,13 @@ class MainWindow(QMainWindow):
         self.cmb_port = ChevronComboBox()
         # 可编辑：没有物理串口时也能手输端口名，或直接输入 loop:// 做无硬件回环演示
         self.cmb_port.setEditable(True)
-        # 两行显示（用户 2026-11-26「串口选择区可以两行显示」）：串口条目
-        # "COM7 — USB-SERIAL CH340 (COM7)" 实测 247px，框内可见宽只有约 164px，
-        # 单行必然截断。两行模式把设备名画第一行、描述画第二行。
+        # 单行显示（用户 2026-11-29「算了，这个串口显示还是改成一行吧」）。
+        # ⚠️ 条目 "COM7 — USB-SERIAL CH340 (COM7)" 实测 247px，而框内可见宽只有
+        #    约 164px，**单行必然省略号截断** —— 这是用户知情后选的：他要的是
+        #    "这一栏和上下几行一样高"，完整名字**展开弹层**看。
+        # ⛔ 2026-11-26 ~ 11-29 之间这里曾开着 set_two_line_display(True)（框变高
+        #    44、条目分两行画），那套实现已整体移除，别再加回来。
         self.cmb_port.setObjectName("portCombo")
-        self.cmb_port.set_two_line_display(True)
         # 宽度由侧栏给出，这里只保底。可编辑下拉框宽度不足会滚动显示，波特率显示错位的老坑
         self._config_fields.append((self.cmb_port, 140))
         self.cmb_port.setMinimumWidth(140)
@@ -4525,14 +4539,32 @@ class MainWindow(QMainWindow):
             # 满尺寸 = 全屏/最大化，不算分屏（这条**不放宽**：接管期间被拉到
             # 满屏就该退出，否则"接收区最大化"会盖着整窗却不铺满）。
             full = rw >= 0.97 and rh >= 0.97
-            want = flush_x and flush_y and std_w and std_h and not full
+            # ⛔⛔ **超出工作区的几何不可能是 Windows 分屏的产物**。
+            #    Snap（左右/上下/四宫格/1/3…）永远把窗口**收进**工作区，
+            #    绝不会比工作区还大。
+            #    2026-11-29 实测抓到的真 bug（本机 1600×1000 屏、available
+            #    1600×952）：窗口 839×**968** 时 rh = 968/952 = **1.017**，
+            #    正好落进 std_h 的 |rh−1|≤0.025 容差带 → std_h=True；而
+            #    full 要求宽高**同时** ≥0.97，宽度 839/1600=0.52 不满足 →
+            #    full=False。于是这个"普通窗口、只是比屏幕还高"的几何被判定成
+            #    "半宽 + 满高二分屏"，_snap_zoom 置真 → 配置卡/发送卡被藏，
+            #    展开接收区再收起时 `_pre_expand_fullscreen = was_snap` 为真
+            #    → 窗口被 showFullScreen **拽回全屏**（自测「全屏展开与复制
+            #    全部」间歇性挂掉就是它：2/5 概率，取决于窗口当刻是 968 还是
+            #    旧版的 980 —— 980/952=1.029 刚好在容差带外，纯属侥幸）。
+            #    容差取固定 8px（不跟 flush_tol 走）：DPI 取整会让真实分屏
+            #    几何顶多溢 1~2px，8px 足够；而 968 这种溢出 16px 的一律拦住。
+            oversize = (g.height() > scr.height() + 8
+                        or g.width() > scr.width() + 8)
+            want = (flush_x and flush_y and std_w and std_h
+                    and not full and not oversize)
             # 诊断（真机排查用）：记录每次判定的几何、容差与结果。
             app_log.info(
                 f"[snap] g={g.x()},{g.y()},{g.width()}x{g.height()} "
                 f"scr={scr.width()}x{scr.height()} rw={rw:.3f} rh={rh:.3f} "
                 f"tol={flush_tol}/{ratio_tol:.3f} "
                 f"flush=({flush_x},{flush_y}) std=({std_w},{std_h}) "
-                f"full={full} want={want} snapped={snapped}")
+                f"full={full} oversize={oversize} want={want} snapped={snapped}")
         else:
             want = self.width() < COMPACT_L2_W    # 拿不到屏幕就退回像素阈值
         if want == self._snap_zoom:

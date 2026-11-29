@@ -766,14 +766,14 @@ QComboBox {
     text-align: left;
 }
 
-/* 串口选择框（用户 2026-11-26「串口选择区可以两行显示」）：允许两行显示，
-   高度从 34（min 20 + padding 12 + 边框 2）涨到 46（min 32）。条目由
-   ChevronComboBox._TwoLineEdit / _PopupItemDelegate 分两行画（设备名 +
-   描述），247px 宽的整串条目在 164px 可见宽里单行必然截断。
-   ⚠️ 只对 objectName=portCombo 的那一颗生效，其它下拉框一律 34。 */
+/* 串口选择框（objectName=portCombo）：高度与其余下拉框一致（34）。
+   ⚠️ 2026-11-26 ~ 11-29 之间这里曾把它撑到 46（min/max-height 32）来放两行
+   文字（设备名 + 描述）；2026-11-29 用户「算了，这个串口显示还是改成一行吧」
+   → 两行显示整套移除，这条规则**回到全局基准**（min/max-height 20），
+   只留 objectName 供 UI 探针识别这一颗框。 */
 QComboBox#portCombo {
-    min-height: 32px;
-    max-height: 32px;
+    min-height: 20px;
+    max-height: 20px;
 }
 
 /* 可编辑下拉框内部那层 QLineEdit：Qt 的 QSS **不支持负 margin**（试过

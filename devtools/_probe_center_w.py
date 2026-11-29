@@ -89,10 +89,14 @@ def report(name: str, widget: QWidget, arrow_w: int) -> None:
     text = (widget.currentText() if isinstance(widget, QComboBox)
             else widget.text())
     adv = widget.fontMetrics().horizontalAdvance(text)
-    # ⛔⛔ 可编辑框（车号/波特率/保留行数）**不参与居中**（2026-11-29 第三轮
-    #    「居中不包括这个」→ 拍板「所有可打字框都不居中」）：删空时只剩一个
-    #    chevron 像空框；打字时字符从光标两侧长、居中会逐字乱跳。它们左对齐，
-    #    这里只报左右留白，不判"等距"（否则必然报 ❌，是假警报）。
+    # ✅ 2026-11-29 第五轮：可编辑框（车号/波特率/保留行数）**也居中**，与
+    #    不可编辑框共用一条准绳。上一轮「所有可打字框都不居中」已被用户推翻。
+    #    原理：居中时内层 QLineEdit 撑满 [EDIT_TARGET_X, w−ARROW_W)，其中心
+    #    (EDIT_TARGET_X + w − ARROW_W)/2 = (w−13)/2，代入 CHEVRON_INK_INSET=14
+    #    后恒等于 (1 + w − 14)/2，所以下面这套"左内缘 ↔ 箭头墨迹"的判据对
+    #    可编辑框同样成立，不必另开分支。
+    #    ⚠️ 唯一例外是文字装不下时 _place_editable 退回左对齐（居中会裁掉首尾），
+    #    那时这里会报"两边不等距"—— 量短文案不触发。
     editable = isinstance(widget, QComboBox) and widget.isEditable()
     runs = ink_runs(widget)
     runs_s = " ".join(f"{a}-{b}" for a, b in runs) if runs else "(无)"
@@ -129,7 +133,7 @@ def report(name: str, widget: QWidget, arrow_w: int) -> None:
         f" | 中心={c:>6.1f} 应={target:>5.1f} 偏={c - target:>+6.1f}"
         f" | {glyph} 文字→箭头={gap_to_glyph:>3}")
     if editable:
-        say("       ⏭  可编辑框：按设计左对齐，不参与居中")
+        say(f"       {'✅ 到左边框与到箭头等距（可编辑框也已居中）' if abs(gap_l - gap_r) <= 2 else '❌ 两边不等距'}")
     else:
         say(f"       {'✅ 到左边框与到箭头等距' if abs(gap_l - gap_r) <= 2 else '❌ 两边不等距'}")
 

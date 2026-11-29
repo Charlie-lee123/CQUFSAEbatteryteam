@@ -1116,15 +1116,8 @@ class _PopupItemDelegate(QStyledItemDelegate):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.delete_enabled = False
-        # 两行条目（串口选择，用户 2026-11-26「串口选择区可以两行显示」）：
-        # 第一行设备名、第二行描述。默认关 —— 其它下拉框一行都不变。
-        self.two_line = False
 
     def sizeHint(self, option, index) -> QSize:      # noqa: N802 (Qt 命名)
-        if self.two_line:
-            # 两行：每行按字体行高 + 行距 4，比单行 ROW_H 高一截
-            h2 = option.fontMetrics.height() * 2 + 8
-            return QSize(0, max(self.ROW_H, h2))
         height = max(self.ROW_H, option.fontMetrics.height() + 12)
         return QSize(0, height)
 
@@ -1143,32 +1136,6 @@ class _PopupItemDelegate(QStyledItemDelegate):
             painter.restore()
 
         raw = str(index.data() or "")
-        if self.two_line and "—" in raw:
-            # 两行条目：设备名（ink）在上、描述（ink_2 次级）在下
-            line1, line2 = ChevronComboBox.split_two_line(raw)
-            right_pad = self.PAD_X + (self.DELETE_W if self.delete_enabled else 0)
-            rect = option.rect.adjusted(self.PAD_X, 0, -right_pad, 0)
-            fm = option.fontMetrics
-            half = rect.height() // 2
-            r1 = QRect(rect.x(), rect.y(), rect.width(), half)
-            r2 = QRect(rect.x(), rect.y() + half, rect.width(), half)
-            painter.save()
-            painter.setFont(option.font)
-            painter.setPen(qcolor("ink"))
-            painter.drawText(r1,
-                             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                             fm.elidedText(line1, Qt.TextElideMode.ElideRight,
-                                           rect.width()))
-            painter.setPen(qcolor("ink_2"))
-            painter.drawText(r2,
-                             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                             fm.elidedText(line2, Qt.TextElideMode.ElideRight,
-                                           rect.width()))
-            painter.restore()
-            if self.delete_enabled and self._deletable(index):
-                self._paint_delete(painter, option)
-            return
-
         painter.save()
         painter.setPen(qcolor("ink"))
         painter.setFont(option.font)
@@ -1230,57 +1197,6 @@ _POPUP_MAX_ROWS = 8
 _POPUP_CHROME_H = 24
 
 
-class _TwoLineEdit(QLineEdit):
-    """两行显示的编辑框：把 ``设备名 — 描述`` 画成上下两行。
-
-    用户 2026-11-26 点名「串口选择区可以两行显示」：串口条目
-    ``COM7 — USB-SERIAL CH340 (COM7)`` 实测 247px 宽，而框内可见宽
-    只有约 164px，单行必然被截断、看不出是哪个串口。QLineEdit 原生
-    单行，无法换行，所以自己画。
-
-    行为：
-      · 未聚焦、有破折号 → 分两行画（第一行 ink、第二行 dimmer）；
-      · 聚焦/编辑中 → 走原生单行渲染，光标、选择、IME 都正常；
-      · 没有破折号/空文本 → 原生单行渲染（居中对齐）。
-    """
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._center = False
-
-    def set_center(self, enabled: bool) -> None:
-        self._center = bool(enabled)
-
-    def paintEvent(self, event) -> None:          # noqa: N802 (Qt 命名)
-        text = self.text()
-        if self.hasFocus() or not text or "—" not in text:
-            super().paintEvent(event)
-            return
-
-        painter = QPainter(self)
-        try:
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-            fm = QFontMetrics(self.font())
-            line1, line2 = ChevronComboBox.split_two_line(text)
-            w = self.width()
-            h = self.height()
-            # 第一行占上半、第二行占下半，各留 2px 呼吸边距
-            r1 = QRect(0, 2, w, max(1, h // 2 - 2))
-            r2 = QRect(0, h // 2, w, max(1, h // 2 - 2))
-            flags = (Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter
-                     if self._center else Qt.AlignmentFlag.AlignLeft
-                     | Qt.AlignmentFlag.AlignVCenter)
-            painter.setPen(qcolor("ink"))
-            painter.setFont(self.font())
-            painter.drawText(r1, flags, fm.elidedText(line1,
-                          Qt.TextElideMode.ElideRight, w))
-            painter.setPen(qcolor("ink_2"))
-            painter.drawText(r2, flags, fm.elidedText(line2,
-                          Qt.TextElideMode.ElideRight, w))
-        finally:
-            painter.end()
-
 class ChevronComboBox(QComboBox):
     """下拉框。箭头用系统图标字体自绘的 chevron，不用 QSS 的三角。
 
@@ -1291,20 +1207,13 @@ class ChevronComboBox(QComboBox):
     弹层条目由 :class:`_PopupItemDelegate` 接管绘制（QSS 的 ``::item`` 在 Fusion
     上失效，见那边的说明）。
 
-    **两行显示**（用户 2026-11-26「串口选择区可以两行显示」）：串口条目形如
-    ``COM7 — USB-SERIAL CH340 (COM7)``，实测 247px 宽，而框内可见宽只有 164px
-    （200 减 padding 12 减箭头 24）—— 单行必然被截断，看不见设备描述。QComboBox
-    原生没有"条目两行"这回事（QLineEdit 永远单行），所以这里自绘：
-      · 关闭状态：框内**分两行**画（第一行设备名、第二行描述）；
-      · 弹层条目：同样两行（见 _PopupItemDelegate 的 two_line 分支）。
-    ⛔ 只对**显式开启**的实例生效（``set_two_line_display(True)``），其余下拉框
-       一行都不变 —— 波特率"115200"这种短文本分两行反而是灾难。
+    ⛔ **曾经有过"框内两行显示"**（2026-11-26，给串口框用），2026-11-29 用户
+       「算了，这个串口显示还是改成一行吧」→ 整套移除。串口框现在同所有下拉
+       框一样是**单行 + 省略号**，完整名字展开弹层看。
     """
 
     ARROW_W = 20
     GLYPH_PX = 11
-    # 两行模式下的行高（逻辑像素）：两行文字 + 一点行距。
-    TWO_LINE_ROW_H = 15
     # 条目右端的「×」被点击：(条目文字)。只在 set_item_delete_enabled(True) 时发。
     delete_requested = Signal(str)
     # 可编辑时内部那层 QLineEdit 的目标 x。Qt 的 QSS 不支持负 margin，样式表
@@ -1338,9 +1247,6 @@ class ChevronComboBox(QComboBox):
         # 水平居中（用户 2026-11-25 只要配置卡那 7 个框）：不碰全局 QSS，
         # 由 setCenterText() 对本实例单独开，见 _fit_text_vertical / setEditable。
         self._center_text = False
-        # 两行显示（用户 2026-11-26「串口选择区可以两行显示」）：默认关，
-        # 只有串口选择框显式开启。见 set_two_line_display。
-        self._two_line = False
         self.currentTextChanged.connect(lambda _text: self._place_edit())
         edit = self.lineEdit()
         if edit is not None:
@@ -1358,133 +1264,39 @@ class ChevronComboBox(QComboBox):
         super().setEditable(editable)
         edit = self.lineEdit()
         if editable and edit is not None:
-            if self._two_line and not isinstance(edit, _TwoLineEdit):
-                # 两行模式在 setEditable 之前就开了：把默认编辑框换成两行版
-                self._install_two_line_edit()
-                return
             edit.installEventFilter(self)
             edit.textChanged.connect(lambda _text: self._place_edit())
-            # 居中标记可能在 setEditable(True) 之前就设了，补一次对齐。
-            if self._center_text:
-                edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self._place_edit()
-
-    def _install_two_line_edit(self) -> None:
-        """把默认的内部 QLineEdit 换成两行版（见 _TwoLineEdit）。
-
-        QComboBox::setLineEdit 会接管新编辑框的所有权并删掉旧的；事件过滤
-        器与 textChanged→_place_edit 的连接要在这个新框上重建（setLineEdit
-        不会替我们接）。
-        """
-        edit = self.lineEdit()
-        if isinstance(edit, _TwoLineEdit):
-            return
-        new_edit = _TwoLineEdit(self)
-        new_edit.set_center(self._center_text)
-        if self._center_text:
-            new_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        new_edit.installEventFilter(self)
-        new_edit.textChanged.connect(lambda _text: self._place_edit())
-        self.setLineEdit(new_edit)
-        self._place_edit()
 
     def setCenterText(self, enabled: bool = True) -> None:
         """只把**本实例**的框内文字水平居中，不影响其它下拉框。
 
-        ⛔⛔ **可编辑框（能直接打字的）一律不居中**（用户 2026-11-29 第三轮：
-            「居中不包括这个」，随后拍板「所有可打字框都不居中」）。
-            原因：可编辑框里的文字是**会变的**——删空时框里一片空白、只剩
-            右边一个 chevron，看着就是个空框；打字时字符从光标处往两边长，
-            居中会让每敲一个字整行文字左右乱跳。而不可编辑框的文字是固定
-            选项，居中才稳。所以这里对 ``isEditable()`` 的实例**直接返回**，
-            把 ``_center_text`` 强制为 False（连同 lineEdit 的 AlignLeft 一起），
-            调用方无需判断——``_center_all_values()`` 照样扫全部值框。
+        ⛔⛔ 2026-11-29 第五轮（用户四张截图：「怎么有的地方没有改到」）：
+            **可编辑框（车号 / 波特率 / 保留行数）也居中**，与不可编辑框用
+            同一条准绳。上一轮"所有可打字框都不居中"的拍板已被用户推翻 ——
+            理由很直接：那几只左对齐的框和上下排居中的框并排，看着就是没改到。
+            代价（用户已知并接受）：打字时字符从光标两侧长，整行文字会随字数
+            左右移动；删空时框里只剩右边一个 chevron。
+            ⚠️ 文字**装不下**时仍退回左对齐（见 _place_editable）：那种情况下
+               居中会把首尾同时裁掉，连端口名开头都看不见。
 
         不可编辑框的文字由 QStyleSheetStyle 画，Qt 6.12 + Fusion 下
         ``text-align`` 实测**完全不起作用**（只有 ``padding-left`` 能挪文字），
         所以按字宽算一条左 padding 居中，上下 padding 仍由
         _fit_text_vertical 按实测墨迹标定，绝不改动。
+        可编辑框走另一条路（文字在内部 QLineEdit 里，吃原生 setAlignment）——
+        见 _place_editable，两条路径都由 _place_edit 分派。
         """
-        editable = self.isEditable()
-        self._center_text = bool(enabled) and not editable
-        edit = self.lineEdit()
-        if editable and edit is not None:
-            # 可编辑：强制左对齐（居中态也要清掉，否则上一次留下的 AlignCenter
-            # 还在 —— 例如车号框在别处被 setAlignment 过）。
-            edit.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        self._center_text = bool(enabled)
         self._fit_key = None
         self._place_edit()
-
-    def set_two_line_display(self, enabled: bool = True) -> None:
-        """开/关**两行显示**（用户 2026-11-26「串口选择区可以两行显示」）。
-
-        开启后：
-          · 框**变高**（两行文字放得下）—— 由 _two_line_height 决定；
-          · 关闭状态的文字**分两行**画（第一行设备名、第二行描述）；
-          · 弹层条目同样两行（见 _PopupItemDelegate.two_line）。
-
-        ⛔ 分隔符固定用 ``—``（全角破折号）切两行：串口条目是
-           ``COM7 — USB-SERIAL CH340 (COM7)``、蓝牙条目是
-           ``AA:BB:… — 名字 — -46dBm（有负载）``，切点就是第一个破折号。
-           ⚠️ 用**第一个**破折号切，不是最后一个 —— 蓝牙那条有三个破折号，
-              切最后一个会把 MAC 和名字并到第一行、还是很长。
-        """
-        self._two_line = bool(enabled)
-        self._fit_key = None
-        if self._item_delegate is not None:
-            self._item_delegate.two_line = bool(enabled)
-        if bool(enabled) and self.isEditable():
-            self._install_two_line_edit()
-        elif not bool(enabled):
-            # 关掉两行模式：恢复原生单行编辑框（换了框才需要，否则原框还在）
-            edit = self.lineEdit()
-            if isinstance(edit, _TwoLineEdit):
-                edit.set_center(False)
-                edit.update()
-        self.updateGeometry()
-        self.update()
-        # 高度变了，编辑框要重新摆。
-        self._place_edit()
-
-    @staticmethod
-    def split_two_line(text: str) -> tuple[str, str]:
-        """``"COM7 — USB-SERIAL CH340 (COM7)"`` → ("COM7", "USB-SERIAL CH340 (COM7)")。
-
-        没有破折号就整体当第一行、第二行留空（短文本不该被硬拆）。
-        """
-        if not text:
-            return ("", "")
-        head, sep, tail = text.partition("—")
-        if not sep:
-            return (text.strip(), "")
-        return (head.strip(), tail.strip())
-
-    def _two_line_height(self) -> int:
-        """两行模式下这个框该有多高（逻辑像素）。
-
-        = 两行文字行高 + 上下 padding + 边框。padding/border 取 ui_theme 里
-        QComboBox 那条规则的实测量（6px 上下 + 1px 边框上下）。
-        ⚠️ 必须与 ui_theme 的 ``QComboBox#portCombo`` 规则一致（min/max-height
-            32 + 12 + 2 = 46）。
-        """
-        rows = 2 * self.TWO_LINE_ROW_H
-        return rows + 6 * 2 + 2
-
-    def sizeHint(self) -> QSize:                 # noqa: N802 (Qt 命名)
-        """两行模式下报更高的期望高度，布局据此给框留位（QSS 的 min/max 兜底）。"""
-        base = super().sizeHint()
-        if self._two_line:
-            return QSize(base.width(), self._two_line_height())
-        return base
-
-
 
     def _place_edit(self) -> None:
         """把文字摆到位 —— 编辑态摆内层编辑框，非编辑态调实例 padding。
 
-        编辑态：x 对齐左端（见 EDIT_TARGET_X）、y 按**实测墨迹**垂直居中
-        （见 _edit_ink_offset）；事件过滤器里每次 Move/Resize 纠一次，样式摆
-        回去就再纠回来。
+        编辑态：x 按居中/左对齐分派（见 _place_editable），y 按**实测墨迹**
+        垂直居中（见 _edit_ink_offset）；事件过滤器里每次 Move/Resize 纠一次，
+        样式摆回去就再纠回来。
         非编辑态：文字由 QStyleSheetStyle 画，挪不动它 —— 改为**改本控件的
         padding**把内容区整体推到位（见 _fit_text_vertical）。
         ⚠️ 防重入同 ChevronSpinBox：量墨迹的 grab() 会激活布局、再触发本函数。
@@ -1501,15 +1313,29 @@ class ChevronComboBox(QComboBox):
             self._placing_edit = False
 
     def _place_editable(self) -> None:
+        """可编辑框：摆内层编辑框的**位置与宽度**，再让它自己居中文字。
+
+        用户 2026-11-29 第五轮（四张截图「怎么有的地方没有改到」）拍板：
+        **可编辑框也居中**，与不可编辑框同一条准绳（墨迹到左内缘 == 到 chevron
+        墨迹）。上一轮"可打字框一律左对齐"的口径已作废。
+
+        ⛔ 水平居中的做法是"把编辑框撑满内容区，让 AlignHCenter 在**整个内容区**
+        里居中"，不是"算一个左偏移去挪编辑框"——后者每次 resize 都要重算、还得
+        跟着字宽抖动。撑满之后：
+
+            编辑框范围 = [EDIT_TARGET_X, w - ARROW_W)
+            其中心      = (EDIT_TARGET_X + w - ARROW_W) / 2 = (w - 13) / 2
+
+        而不可编辑框的准绳是 ``(1 + w - CHEVRON_INK_INSET) / 2``，代入
+        ``CHEVRON_INK_INSET = 14``、``EDIT_TARGET_X = 7``、``ARROW_W = 20``：
+        ``(w-13)/2`` **恒等于** ``(1 + w - 14)/2``。两条路径天生对齐 —— 改
+        ARROW_W / EDIT_TARGET_X / CHEVRON_INK_INSET 任一个都要重新验这个等式，
+        否则可编辑框会比旁边不可编辑的框偏几像素（这正是用户截图指的东西）。
+
+        ⚠️ 竖直仍按**实测墨迹**居中（_edit_ink_offset），与居中无关，别动。
+        """
         edit = self.lineEdit()
         if edit is None:
-            return
-        # 两行模式下：让 QComboBox 自己的布局把编辑框铺满内容区（高度=两行），
-        # 我们只做最小干预。若再按单行墨迹居中，编辑框会被压成一行高、
-        # 第二行没地方画（用户 2026-11-26「串口选择区可以两行显示」）。
-        if self._two_line:
-            if edit.x() != self.EDIT_TARGET_X:
-                edit.move(self.EDIT_TARGET_X, edit.y())
             return
         x = self.EDIT_TARGET_X
         y = edit.y()
@@ -1517,20 +1343,42 @@ class ChevronComboBox(QComboBox):
         if offset is not None:
             y = round(self.height() / 2.0 - offset)
             y = max(0, min(self.height() - edit.height(), y))
-        # ⛔⛔ 可编辑框**不做水平居中**（用户 2026-11-29 第三轮「居中不包括这个」，
-        #    随后拍板「所有可打字框都不居中」）：
-        #      · 删空时框里一片空白、只剩右边一个 chevron，就是个空框；
-        #      · 打字时字符从光标两侧长，居中会让整行文字逐字左右乱跳。
-        #    所以这里只摆**垂直**（按实测墨迹居中，见 _edit_ink_offset），
-        #    水平一律回到 EDIT_TARGET_X 左对齐。
-        # ⚠️ 上一轮为居中而写的两件事必须**一并撤回**，否则会残留：
-        #    ① 把编辑框撑满 ``0..width-ARROW_W``（左对齐态编辑框本就该只从
-        #       EDIT_TARGET_X 起，撑满是"半截矩形里居中"的配套动作）；
-        #    ② 非对称 ``textMargins(shift, 0, -shift, 0)``（那是把文字整体
-        #       右移半个箭头宽的补丁）—— 必须清回 0，否则光标起点也被右移，
-        #       文字看着仍然不贴左。
+        # 编辑框宽度：不居中时只让出箭头区、贴左；居中时**撑满**内容区，
+        # 让 AlignHCenter 在整个内容区里均分（见 docstring 的恒等式）。
+        if self._center_text:
+            want_w = max(0, self.width() - self.ARROW_W - x)
+            align = Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter
+        else:
+            want_w = edit.width()
+            align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        if edit.alignment() != align:
+            edit.setAlignment(align)
+        # ⛔ textMargins 必须是对称的 0/0：撑满 + AlignHCenter 之后，任何一侧
+        #    的非零边距都会把居中域推歪（上一版为"半个箭头宽偏移"写过
+        #    ``(shift, 0, -shift, 0)`` 那种补丁，必须清掉）。
         if edit.textMargins() != QMargins(0, 0, 0, 0):
             edit.setTextMargins(0, 0, 0, 0)
+        # 文字装不下时**退回左对齐**：居中会把首尾同时裁掉（端口名 "COM7 — …"
+        # 开头就被吃掉了），那时宁可左边起排，至少还能看到开头。
+        if self._center_text:
+            need = edit.fontMetrics().horizontalAdvance(edit.text())
+            if need > want_w - 4:
+                want_w = edit.width()
+                align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+                if edit.alignment() != align:
+                    edit.setAlignment(align)
+                # ⛔ 退回左对齐还不够：QLineEdit 会**把光标位置滚进视野**。
+                #    setCurrentIndex / 程序设置文字之后光标停在末尾，于是这个
+                #    200px 宽、内容 279px 的框从**尾部**开始显示 —— 截图里
+                #    "COM7 — USB-SERIAL CH340 (COM7)" 显示成 "ERIAL CH340 (COM7)"，
+                #    端口名 COM7 整个看不见，还没有省略号。
+                #    只在**没有焦点**时把光标归零：那是"已选好的静态值"，从头
+                #    显示才符合预期；用户真在打字时绝不能动光标（归零会让后续
+                #    输入插到开头，直接毁掉输入体验）。
+                if not edit.hasFocus():
+                    edit.setCursorPosition(0)
+        if edit.width() != want_w:
+            edit.resize(want_w, edit.height())
         if edit.x() != x or edit.y() != y:
             edit.move(x, y)
 
@@ -1773,8 +1621,6 @@ class ChevronComboBox(QComboBox):
             view = self.view()
             self._item_delegate = _PopupItemDelegate(view)
             self._item_delegate.delete_enabled = self._item_delete
-            # 两行显示（串口选择，用户 2026-11-26）：先开标志后弹层也要生效
-            self._item_delegate.two_line = self._two_line
             view.setItemDelegate(self._item_delegate)
             # 「×」要能点中：弹层条目由委托画，命中判定得自己接鼠标。
             # 过滤器挂在 viewport 上（条目区域就是它），并且开鼠标跟踪 ——
@@ -1806,18 +1652,9 @@ class ChevronComboBox(QComboBox):
         """
         view = self.view()
         fm = view.fontMetrics()
-        # 两行模式下按**较长的那一行**量宽（条目在弹层里也分两行画），
-        # 按整串量会把弹层撑得 unnecessarily 宽。
         widest = 0
         for i in range(self.count()):
-            text = self.itemText(i)
-            if self._two_line and "—" in text:
-                line1, line2 = self.split_two_line(text)
-                w = max(fm.horizontalAdvance(line1),
-                        fm.horizontalAdvance(line2))
-            else:
-                w = fm.horizontalAdvance(text)
-            widest = max(widest, w)
+            widest = max(widest, fm.horizontalAdvance(self.itemText(i)))
         # 弹层**只按需要变宽**：够放下"最宽选项 + 委托左右的文字内边距"就行。
         # 这里原来写死 +84（那还是条目由 QSS 画、外边距 12px 时的旧余量），
         # 条目改由 _PopupItemDelegate 画、QSS margin 归零之后它就明显偏宽了

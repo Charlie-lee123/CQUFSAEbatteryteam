@@ -6,8 +6,10 @@ r"""真平台探针：配置卡 7 个下拉框「框内文字水平居中」的�
     （2026-11-29 第三版口径：用户要的是"字符中央距离左边框和箭头的距离相等"，
      ⛔ 不是整框中线 —— 那会把箭头右侧空白也算进均分范围，偏右约 6.5px）
   B 竖直墨迹中心仍落在框高一半 ±3px（不破坏 _fit_text_vertical 的标定）
-  C 可编辑框（车号/波特率/保留行数）的 QLineEdit 确为 **AlignLeft**
-    （2026-11-29 第三轮拍板「所有可打字框都不居中」；不可编辑框走计算 padding）
+  C 可编辑框（车号/波特率/保留行数）的 QLineEdit 确为 **AlignHCenter**
+    （2026-11-29 第五轮：用户推翻上一轮「所有可打字框都不居中」，改为**也居中**。
+     实现是把内层编辑框撑满内容区再 AlignHCenter，其中心 (w−13)/2 **恒等于**
+     不可编辑框的准绳 (1+w−14)/2，两条路径共用一条中线）
   D 设置面板的 SOC 来源下拉框仍是左对齐（本改动绝不污染全局 QSS）
   E QSettings 前后零变化
 
@@ -112,11 +114,6 @@ def main() -> int:
 
         for attr in ATTRS:
             combo = getattr(win, attr)
-            # ⛔ 两行显示的串口框（cmb_port）不参与居中：它一行设备名、一行描述，
-            #    多行左对齐才读得下去，_center_all_values 里也是显式跳过。
-            if getattr(combo, "_two_line", False):
-                print(f"  SKIP  A/B {attr}: 两行显示模式，按设计不居中")
-                continue
             # 串口列表可能为空：给它一段临时文字量墨迹，量完还原。
             text = combo.currentText() or ("COM3" if attr == "cmb_port" else "")
             box = _ink_box(combo, text)
@@ -130,22 +127,15 @@ def main() -> int:
                         if getattr(combo, "_arrows", True)
                         else combo.width() / 2.0)
             target_y = combo.height() / 2.0
-            if combo.isEditable():
-                # ⛔⛔ 可编辑框**不居中**（2026-11-29 第三轮「居中不包括这个」
-                #    → 拍板「所有可打字框都不居中」）：删空时框里只剩一个
-                #    chevron 像空框；打字时字符从光标两侧长、居中会逐字乱跳。
-                #    它们左对齐，墨迹起点应在 ``EDIT_TARGET_X(7) + 行盒内移(≈2)``
-                #    = 9px 附近，用"中心 − 半个字宽"反推墨迹左端来断。
-                tw = combo.fontMetrics().horizontalAdvance(text)
-                left_edge = cx - tw / 2.0
-                check(f"A {attr} 可编辑框左对齐（左端 9px ±4）",
-                      abs(left_edge - 9.0) <= 4.0,
-                      f"text={text!r} ink={box} left={left_edge:.1f} "
-                      f"style={combo.styleSheet()!r}")
-                check(f"B {attr} 竖直墨迹中心未动（±3px）",
-                      abs(cy - target_y) <= 3,
-                      f"cy={cy:.1f} target={target_y:.1f} h={combo.height()}")
-                continue
+            # ✅ 2026-11-29 第五轮：可编辑框（车号/波特率/保留行数）**也居中**，
+            #    与不可编辑框用同一条准绳。上一轮「所有可打字框都不居中」的
+            #    拍板已被用户推翻（他看并排的框一左一右，断定"有的地方没改到"）。
+            #    原理：居中时内层 QLineEdit 撑满 [EDIT_TARGET_X, w−ARROW_W)，
+            #    其中心 (EDIT_TARGET_X + w − ARROW_W)/2 = (w−13)/2，代入
+            #    CHEVRON_INK_INSET=14 后**恒等于** (1 + w − 14)/2 —— 两条路径
+            #    天生落在同一条准绳上，所以这里共用 target_x。
+            #    ⚠️ 唯一例外是"文字装不下"：_place_editable 那时会退回左对齐
+            #    （居中会把首尾同时裁掉），探针量的是默认短文案，不触发。
             check(f"A {attr} 文字水平居中（±2.5px）",
                   abs(cx - target_x) <= 2.5,
                   f"text={text!r} ink={box} cx={cx:.1f} target={target_x:.1f} "
@@ -160,8 +150,9 @@ def main() -> int:
             edit = combo.lineEdit()
             if combo.isEditable() and edit is not None:
                 editable_align[attr] = (int(edit.alignment().value),
-                                        int(Qt.AlignmentFlag.AlignLeft.value))
-        check("C 三个可编辑框的 QLineEdit 已是 AlignLeft",
+                                        int((Qt.AlignmentFlag.AlignHCenter
+                                             | Qt.AlignmentFlag.AlignVCenter).value))
+        check("C 三个可编辑框的 QLineEdit 已是 AlignHCenter（居中）",
               len(editable_align) == 3
               and all(a == b for a, b in editable_align.values()),
               str(editable_align))
