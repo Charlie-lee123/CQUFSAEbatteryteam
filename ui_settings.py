@@ -4594,15 +4594,18 @@ class SettingsDialog(QDialog):
         self.spin_db_days = ChevronSpinBox()
         self.spin_db_days.setRange(1, 365)
         self.spin_db_days.setValue(7)
-        self.spin_db_days.setSuffix(" 天")
+        # ⛔⛔ 2026-11-29 第十轮（用户截图 #3「这些框只用框数字，单位放外面
+        #    不会变了」）：统一口径 —— 全产品的单位都不进框，`setSuffix` 一律
+        #    不用。这一处原来还留着 ``setSuffix(" 天")`` 是漏网（本轮验签
+        #    [G10a] 抓出来的），现在改成 `_with_unit` 包装，框里只剩数字。
         self.spin_db_days.setToolTip("导出最近这么多天的会话数据（按帧，一天可能上万行）")
-        # 宽度按**当前文字**动态收紧（用户 2026-11-02 第三次点名"空太多"）：
-        # 固定成「365 天」的宽度时，值=7 右侧会空一大片（实测 w=124、空白 73~101px）。
-        # 由 _fit_db_days_width 在每次数值变化后按 text() 像素宽重设（下限 64、
-        # 上限 124 保证「365 天」放得下）。
+        # 宽度按**当前文字**动态收紧（用户 2026-11-02 第三次点名"空太多"）。
+        # ⚠️ 单位外置后 text() 里不再有 " 天"，_fit_db_days_width 也跟着改成
+        #    只量数字（见那边的说明）—— 否则会按旧口径多留一截。
         self._fit_db_days_width()
         self.spin_db_days.valueChanged.connect(
             lambda _=0: self._fit_db_days_width())
+        self._db_days_field = self._with_unit(self.spin_db_days, " 天")
         self.btn_db_export = InkButton("导出 CSV", variant="ghost")
         self.btn_db_export.setToolTip(
             "把所选天数内的帧导出成 CSV：一行 = 一帧，电芯/温度空格分隔，"
@@ -4615,7 +4618,7 @@ class SettingsDialog(QDialog):
         # 别给按钮加 stretch，否则会拉成一条长条。
         export_row.addStretch(1)
         export_row.addWidget(self.btn_open_db_dir)
-        export_row.addWidget(self.spin_db_days)
+        export_row.addWidget(self._db_days_field)
         export_row.addWidget(self.btn_db_export)
 
         # 统计行：**懒加载** —— 打开面板不查库，点「刷新」才 SELECT。
@@ -4679,20 +4682,24 @@ class SettingsDialog(QDialog):
         self._flash_btn(self.btn_db_export, f"✓ {rows} 行")
 
     def _fit_db_days_width(self) -> None:
-        """按当前文字（如「7 天」）收紧「近 N 天」数字框，避免大段空白。
+        """按当前数字（如「7」）收紧「近 N 天」数字框，避免大段空白。
 
-        用户 2026-11-02 三次点名"空太多"：固定成能放「365 天」的宽度时，值=7
-        右侧会空一大片。这里按 ``text()``（含 " 天" 后缀）的实测像素宽重设固定宽：
-        ``+22`` 是右侧上下箭头的自绘宽度，``+16`` 是左右文字内边距；下限 64 保证
-        单/双位数够看，上限 124 与「365 天」实测（85px + 22 + 16 ≈ 123）对齐，
-        既不裁「365 天」、又不给「7 天」留大段空白。数值一变就重算（见 valueChanged）。
+        用户 2026-11-02 三次点名"空太多"：固定成能放「365」的宽度时，值=7
+        右侧会空一大片。
+
+        2026-11-29 第十轮：单位「天」已挪到框外（`_with_unit`），所以这里量的是
+        **纯数字**（`str(value())`），不再是 `text()`（那会带 " 天"）。
+        ``+22`` 右侧上下箭头自绘宽、``+16`` 左右文字内边距；下限 64 保证
+        单/双位数够看，上限 124 让「365」在最宽的一档也放得下。
+        ⛔ 别再改回 `spin.text()` —— 单位外置后它不含后缀，但**含 groupSeparator
+        与 padding 语义**，量数字用 `str(value())` 更准。
         """
         spin = getattr(self, "spin_db_days", None)
         if spin is None:
             return
         fm = spin.fontMetrics()
-        need = fm.horizontalAdvance(spin.text()) + 22 + 16   # 22=上下箭头, 16=左右内边距
-        spin.setFixedWidth(max(64, min(124, need)))           # 64=下限, 124=「365 天」实测上限
+        need = fm.horizontalAdvance(str(spin.value())) + 22 + 16   # 22=上下箭头, 16=左右内边距
+        spin.setFixedWidth(max(64, min(124, need)))           # 64=下限, 124=「365」实测上限
 
     # ------------------------------------------------------------ 协议
 
