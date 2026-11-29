@@ -89,6 +89,11 @@ def report(name: str, widget: QWidget, arrow_w: int) -> None:
     text = (widget.currentText() if isinstance(widget, QComboBox)
             else widget.text())
     adv = widget.fontMetrics().horizontalAdvance(text)
+    # ⛔⛔ 可编辑框（车号/波特率/保留行数）**不参与居中**（2026-11-29 第三轮
+    #    「居中不包括这个」→ 拍板「所有可打字框都不居中」）：删空时只剩一个
+    #    chevron 像空框；打字时字符从光标两侧长、居中会逐字乱跳。它们左对齐，
+    #    这里只报左右留白，不判"等距"（否则必然报 ❌，是假警报）。
+    editable = isinstance(widget, QComboBox) and widget.isEditable()
     runs = ink_runs(widget)
     runs_s = " ".join(f"{a}-{b}" for a, b in runs) if runs else "(无)"
     say(f"  [{name:<20}] w={w:>4} t={adv:>3} text={text!r:<11} 墨迹段: {runs_s}")
@@ -108,14 +113,25 @@ def report(name: str, widget: QWidget, arrow_w: int) -> None:
     else:
         glyph = "(单段)"
         gap_to_glyph = -1
-    gap_l = t_left
-    gap_r = w - t_right
-    half = w / 2.0
+    # ⛔⛔ 2026-11-29 **第三版**口径（用户原话）：「我的意思是字符中央距离左边框
+    #    和箭头的距离相等」。所以右界是**箭头墨迹左缘**，不是框的右缘 ——
+    #    按框右缘算（第二版）会把箭头右侧那片空白也均分进去，文字偏右约 6.5px。
+    ink_start = 1                                  # 左 1px 描边内缘
+    if gap_to_glyph >= 0:
+        ink_end = t_right + gap_to_glyph           # 箭头墨迹左缘
+    else:
+        ink_end = w - 1                            # 无箭头：退回整框内缘
+    gap_l = t_left - ink_start
+    gap_r = ink_end - t_right
     c = (t_left + t_right) / 2.0
+    target = (ink_start + ink_end) / 2.0
     say(f"       左={gap_l:>3} 右={gap_r:>3} 差={gap_l - gap_r:>+4}"
-        f" | 中心={c:>6.1f} 应={half:>5.1f} 偏={c - half:>+6.1f}"
+        f" | 中心={c:>6.1f} 应={target:>5.1f} 偏={c - target:>+6.1f}"
         f" | {glyph} 文字→箭头={gap_to_glyph:>3}")
-    say(f"       {'✅ 左右等距' if abs(gap_l - gap_r) <= 2 else '❌ 左右不等距'}")
+    if editable:
+        say("       ⏭  可编辑框：按设计左对齐，不参与居中")
+    else:
+        say(f"       {'✅ 到左边框与到箭头等距' if abs(gap_l - gap_r) <= 2 else '❌ 两边不等距'}")
 
 
 def collect(dlg: SettingsDialog) -> None:

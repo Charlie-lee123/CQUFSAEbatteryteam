@@ -3551,11 +3551,16 @@ def check_customization(app: QApplication) -> None:
             _centers = [_measure_ink_center(ctl) for ctl in _form_ctls]
             assert all(v is not None for v in _centers), \
                 f"串口配置栏里有控件没量到文字墨迹：{_centers}"
-            # 目标 = **整个框**的中线（用户 2026-11-29 第二版口径：「字符距离
-            # 两侧的距离都要相等」）。⛔ 别再退回"去掉箭头的内容区中线"：
-            # 箭头只是装饰，按它算等于把文字整体挤左 ARROW_W/2 = 10px。
+            # 目标 = **文字墨迹到左内缘与到箭头墨迹等距**（用户 2026-11-29
+            # 第三版口径，原话「我的意思是字符中央距离左边框和箭头的距离相等」）。
+            # ⛔ 别再退回前两版：① 去掉箭头的"内容区中线"（PASS 时实际偏左
+            #    ARROW_W/2）；② "整框中线 width/2"（把箭头右侧那片空白也算进
+            #    均分范围，偏右约 6.5px，正是用户这次指的"还是不等"）。
+            # 目标中心 = (左内缘 1 + 箭头墨迹左缘 (w-14)) / 2。
+            # ⚠️ 无箭头的框（模组数）没有这个中线，仍是整框 width/2。
             # 字形左右墨迹不完全对称，留 4px 容差（真机实测都落在 ±2.5 内）。
             # ⚠️ 可编辑框跳过这条，单独断"左对齐"（见上一条注释）。
+            from ui_controls import CHEVRON_INK_INSET as _CHEV
             _bad = []
             for _ctl, _c in zip(_form_ctls, _centers):
                 if _ctl.isEditable():
@@ -3568,12 +3573,15 @@ def check_customization(app: QApplication) -> None:
                         _bad.append(("editable-left", _ctl.currentText(),
                                      round(_left, 1)))
                     continue
-                if abs(_c - _ctl.width() / 2.0) > 4:
-                    _bad.append(("not-centered", round(_c, 1),
-                                 round(_ctl.width() / 2.0, 1)))
+                if getattr(_ctl, "_arrows", True):
+                    _tgt = (1.0 + (_ctl.width() - _CHEV)) / 2.0
+                else:
+                    _tgt = _ctl.width() / 2.0
+                if abs(_c - _tgt) > 4:
+                    _bad.append(("not-centered", round(_c, 1), round(_tgt, 1)))
             assert not _bad, \
                 (f"串口配置栏的文字位置不对（可编辑框该左对齐、"
-                 f"不可编辑框该在整框中线）：centers="
+                 f"不可编辑框该在「左内缘↔箭头墨迹」的中线）：centers="
                  f"{[round(v, 1) for v in _centers]} bad={_bad}")
 
         # （"点行标签不该切换开关"的回归放在 3) 段的开关循环里，与"按下即翻转"
@@ -4188,12 +4196,19 @@ def check_customization(app: QApplication) -> None:
                     _c = _measure_ink_center(_w)
                     if _c is None:
                         continue
-                    # ⛔ 判据是**整个框**的中线（用户 2026-11-29 第二版口径）：
-                    #    「字符距离两侧的距离都要相等」。别再减 ARROW_W ——
-                    #    那是上一轮的"内容区中线"，箭头只是装饰，按它算等于
-                    #    默认接受文字整体偏左 10~11px（正是用户这次指出的问题）。
-                    #    无箭头的框（模组数）两种算法本来就一致。
-                    _target = _w.width() / 2.0
+                    # ⛔ 判据 = **文字墨迹到左内缘与到箭头墨迹等距**（用户 2026-11-29
+                    #    第三版口径，原话「我的意思是字符中央距离左边框和箭头的
+                    #    距离相等」）。别再退回前两版：
+                    #      ① 内容区中线 (w-ARROW_W)/2 → 偏左 ARROW_W/2；
+                    #      ② 整框中线 w/2 → 箭头右侧那片空白也被算进均分，
+                    #         偏右约 6.5px（正是用户这次指的"还是不等"）。
+                    #    目标中心 = (左内缘 1 + 箭头墨迹左缘 (w-14)) / 2。
+                    #    无箭头的框（模组数，_arrows=False）没有箭头，仍是整框中线。
+                    from ui_controls import CHEVRON_INK_INSET as _CHEV
+                    if getattr(_w, "_arrows", True):
+                        _target = (1.0 + (_w.width() - _CHEV)) / 2.0
+                    else:
+                        _target = _w.width() / 2.0
                     if abs(_c - _target) > 2.5:
                         _bad.append((_nm, round(_c, 1), round(_target, 1)))
                 assert not _bad, \

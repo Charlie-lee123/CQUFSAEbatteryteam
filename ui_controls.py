@@ -1062,6 +1062,18 @@ class SearchEdit(QLineEdit):
 
 # ------------------------------------------------------------------ 下拉框箭头
 
+#: chevron **墨迹**左缘距控件右缘的距离（逻辑像素）。
+#:
+#: 下拉框（ARROW_W=20、GLYPH_PX=11）与数字框（ARROW_W=22、GLYPH_PX=9）参数不同，
+#: 但实测**渲染出来的墨迹列区间完全一致**：逻辑 ``[w-14, w-6]``。
+#: （dpr=2 抓图，两类各 7 个样本，见 2026-11-29 第三版量测。）
+#:
+#: ⛔ 这个数不能从 ARROW_W 推 —— ``_draw_chevron`` 的 rect 各是
+#:    ``QRectF(w-ARROW_W, …, ARROW_W, …)``，字形在里面 AlignCenter，
+#:    墨迹宽度由 icon 字体的 ``GLYPH_PX`` 决定，两者一变这个常数就得重新量。
+CHEVRON_INK_INSET = 14
+
+
 def _draw_chevron(painter: QPainter, rect: QRectF, glyph: str, px: int,
                   color: QColor) -> None:
     painter.save()
@@ -1580,27 +1592,38 @@ class ChevronComboBox(QComboBox):
             f"QComboBox {{ padding: {top}px {right}px {bottom}px {left}px; }}")
 
     def _centered_left(self, text: str) -> int:
-        """算出"字符墨迹在**整个框宽**里左右等距"所需的 ``padding-left``。
+        """算出"字符墨迹到**左内缘**与到**箭头墨迹**等距"所需的 ``padding-left``。
 
-        用户 2026-11-29（第二版口径，比 11-28 更严）：「像这样的框里面字符距离
-        两侧的距离都要相等，这明显不相等，别的框也一样」。上一轮把墨迹摆在
-        ``(width - ARROW_W)`` 的内容区中线 —— 数字看着是"居中"的，但对比的是
-        **整个框**的左右两缘，箭头明明只是装饰，却把文字整体挤左了 ARROW_W/2
-        （实测赛季框：左留白 14 / 右留白 33）。
+        ⛔⛔ 这是**第三版**口径（用户 2026-11-29，原话）：
+            「我的意思是**字符中央距离左边框和箭头的距离相等**」。
+
+        口径演进（三版，别搞混）：
+          ① `(width - ARROW_W)/2` —— 内容区中线，文字整体偏左 ARROW_W/2；
+          ② `width / 2`           —— 整框中线，没算箭头那块也是"视觉面积"；
+          ③ 本函数               —— 墨迹到左内缘 == 到 chevron 墨迹。
+        用户认可的最终形态是 ③：箭头在视觉上占了一块，所以文字的有效居中止于
+        **箭头墨迹左缘**，不是框的右缘。目标墨迹中心 = ``(左内缘 + 箭头墨迹左缘)/2``。
+        以 142 宽的「开屏动画」为例：``(1 + 128) / 2 = 64.5``，比 ② 的 71 再左移 6.5。
 
         实测映射（dpr=2 抓图，11 个下拉框全对得上）：``墨迹中心 = 1 + left +
-        字号行盒的中心``，那个 1 是左 1px 描边。令它等于 ``width/2`` 就得到理想值；
-        行盒与墨迹之间那点 side bearing 差值由 _ink_bias 补掉。
+        字号行盒的中心``，那个 1 是左 1px 描边；行盒与墨迹之间那点 side bearing
+        差值由 _ink_bias 补掉。
 
         ⛔ 两条硬上限，越界就退回"内容区居中"（宁可略偏也不截字）：
           · 内容区宽 = ``width - left - ARROW_W - 2``（2 = 左右描边），必须
             装得下 text_w，否则 QStyleSheetStyle 会把文字省略成"20…"；
-          · 墨迹右端不能钻进 chevron（墨迹起点 ``width - 14``，留 2px）。
+          · 墨迹右端不能钻进 chevron（墨迹起点 ``width - CHEVRON_INK_INSET``，
+            留 2px）。
         实测窄框（赛季 82 / SOC 来源 80）刚好落在上限上，仍能等距。
         """
         fm = self.fontMetrics()
         text_w = fm.horizontalAdvance(text)
-        ideal = int(round(self.width() / 2 - 1 - text_w / 2 - _ink_bias(fm, text)))
+        # 两个端点：左 = 1px 描边内缘；右 = 箭头墨迹左缘（chevron 在 [w-14, w-6]）。
+        # 目标墨迹中心取这两者的中点。142 宽 → (1 + 128) / 2 = 64.5。
+        ink_left_edge = 1.0
+        ink_right_edge = self.width() - CHEVRON_INK_INSET
+        target = (ink_left_edge + ink_right_edge) / 2.0
+        ideal = int(round(target - 1 - text_w / 2 - _ink_bias(fm, text)))
         limit = self.width() - text_w - self.ARROW_W - 4
         return max(2, min(ideal, limit))
 
@@ -2193,26 +2216,43 @@ class ChevronSpinBox(QSpinBox):
             want = QRect(0, want_y, self.width() - inset, self._edit.height())
             if self._edit.geometry() != want:
                 self._edit.setGeometry(want)
-            # ---- 水平：居中态把文字矩形整体右移半个箭头宽 ----
-            # 用户 2026-11-29（第二版口径）：「像这样的框里面字符距离两侧的距离
-            # 都要相等，这明显不相等，别的框也一样」。编辑框让开箭头后是
-            # ``0..width-ARROW_W``，在里面 AlignCenter 得到的是**内容区**中线，
-            # 对整框来说偏左 ARROW_W/2 = 11px（实测温度行数框：左 13 / 右 36）。
-            # 用非对称 textMargins 补这 11px：左边距 +shift、右边距 -shift，
-            # 矩形宽度不变 ⇒ 长数值的可用字符数一字不少（负右边距实测有效）。
-            # ⛔ 不能改成"编辑框直接摆在 width/2 上"：编辑框右缘一越过
+            # ---- 水平：居中态把文字矩形整体右移，使墨迹到左内缘与到箭头等距 ----
+            # ⛔⛔ **第三版**口径（用户 2026-11-29）：「我的意思是**字符中央距离
+            #   左边框和箭头的距离相等**」。前两版分别是"内容区中线"和"整框中线"，
+            #   前者把箭头当不存在（偏左 ARROW_W/2），后者把箭头右侧那片空白也
+            #   算进均分范围（偏右约 CHEVRON_INK_INSET/2）。
+            #   正解：文字的有效居中止于**箭头墨迹左缘**（w-14，实测两类框一致）。
+            #
+            # 编辑框让开箭头后是 ``0..width-ARROW_W``，在里面 AlignCenter 得到内容区
+            # 中线 ``(width-ARROW_W)/2``；目标墨迹中心是
+            # ``(左内缘 1 + 箭头墨迹左缘 (w-14)) / 2``。
+            # 需要的位移 = 目标 − 内容区中线：
+            #   下拉 20： (w-13)/2 − (w-20)/2 = +3.5
+            #   数字 22： (w-13)/2 − (w-22)/2 = +4.5
+            # 换算成 padding-left/right 的对称抵消（左边 +s、右边 -s，
+            # 矩形宽度不变 ⇒ 长数值的可用字符数一字不少，负右边距实测有效）。
+            # 推导：AlignHCenter 的中心 = (L + edit_w - R)/2；令 L=6+s、R=6-s
+            # 得中心 = edit_w/2 + s ⇒ 一个 s 正好搬一个像素，别写成 2s。
+            # ⛔ 不能改成"编辑框直接摆在目标 x 上"：编辑框右缘一越过
             #    width-ARROW_W 就把自绘的 chevron 盖掉了。
             if self._center_text and self._arrows:
                 edit_w = self.width() - self.ARROW_W
                 text_w = self._edit.fontMetrics().horizontalAdvance(
                     self._edit.text())
-                # shift 的上限还受"文字别顶出编辑框右缘"约束：越界就被裁字。
+                want_delta = (self.width() - CHEVRON_INK_INSET + 1) / 2.0 \
+                    - edit_w / 2.0
+                # 上限：文字别顶出编辑框右缘（越界就被裁字）。
+                # ⛔ 别用 ``round()``：数字框的 want_delta 恒为 **+4.5**，而
+                #    Python 的 round 是银行家舍入 —— ``round(4.5) == 4``，
+                #    会让每个数字框整体偏左 1px（实测 '0 ℃' 框 Δ 从 -1.0 恶化
+                #    到 -3.0 直接假挂）。这里写 +0.5 再截断，是真的四舍五入。
+                shift = max(0, min(int(want_delta + 0.5),
+                                   (edit_w - text_w) // 2))
                 # ⛔ 这里**不加** _ink_bias：实测对下拉框有效、对数字框反而
                 #    整体左移 2px（QLineEdit 的行内布局与 tightBoundingRect
                 #    对不上：单字 "0" 的 tight 偏右 2px，但实际渲染是居中的）。
                 #    数字的字形左右 side bearing 本来就近似对称，纯 advance
                 #    已能让左右留白落在 0~1px 内。
-                shift = max(0, min(self.ARROW_W // 2, (edit_w - text_w) // 2))
             else:
                 shift = 0
             _m = QMargins(self.TEXT_MARGIN[0] + shift, 0,

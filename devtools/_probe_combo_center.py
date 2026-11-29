@@ -2,10 +2,12 @@
 r"""真平台探针：配置卡 7 个下拉框「框内文字水平居中」的像素验收。
 
 判据（写 _check/combo_center_probe.txt）：
-  A 7 个框的**文字墨迹中心**落在「整个框」的中线 ±2.5px
-    （2026-11-29 第二版口径：用户要的是"字符到框左右两缘等距"，箭头只是装饰）
+  A 7 个框的**文字墨迹中心**落在「左内缘 ↔ 箭头墨迹」的中线 ±2.5px
+    （2026-11-29 第三版口径：用户要的是"字符中央距离左边框和箭头的距离相等"，
+     ⛔ 不是整框中线 —— 那会把箭头右侧空白也算进均分范围，偏右约 6.5px）
   B 竖直墨迹中心仍落在框高一半 ±3px（不破坏 _fit_text_vertical 的标定）
-  C 可编辑框的 QLineEdit 对齐确为 AlignCenter（不可编辑框走计算 padding）
+  C 可编辑框（车号/波特率/保留行数）的 QLineEdit 确为 **AlignLeft**
+    （2026-11-29 第三轮拍板「所有可打字框都不居中」；不可编辑框走计算 padding）
   D 设置面板的 SOC 来源下拉框仍是左对齐（本改动绝不污染全局 QSS）
   E QSettings 前后零变化
 
@@ -33,6 +35,7 @@ import ui_theme
 
 ATTRS = ("cmb_link", "cmb_port", "cmb_baud", "cmb_stopbits",
          "cmb_bytesize", "cmb_parity", "cmb_rx_lines")
+from ui_controls import CHEVRON_INK_INSET
 ARROW_W = 20
 
 _RESULTS: list[tuple[str, bool, str]] = []
@@ -123,8 +126,26 @@ def main() -> int:
             left, top, right, bottom = box
             cx = (left + right) / 2.0
             cy = (top + bottom + 1) / 2.0
-            target_x = combo.width() / 2.0
+            target_x = ((1.0 + combo.width() - CHEVRON_INK_INSET) / 2.0
+                        if getattr(combo, "_arrows", True)
+                        else combo.width() / 2.0)
             target_y = combo.height() / 2.0
+            if combo.isEditable():
+                # ⛔⛔ 可编辑框**不居中**（2026-11-29 第三轮「居中不包括这个」
+                #    → 拍板「所有可打字框都不居中」）：删空时框里只剩一个
+                #    chevron 像空框；打字时字符从光标两侧长、居中会逐字乱跳。
+                #    它们左对齐，墨迹起点应在 ``EDIT_TARGET_X(7) + 行盒内移(≈2)``
+                #    = 9px 附近，用"中心 − 半个字宽"反推墨迹左端来断。
+                tw = combo.fontMetrics().horizontalAdvance(text)
+                left_edge = cx - tw / 2.0
+                check(f"A {attr} 可编辑框左对齐（左端 9px ±4）",
+                      abs(left_edge - 9.0) <= 4.0,
+                      f"text={text!r} ink={box} left={left_edge:.1f} "
+                      f"style={combo.styleSheet()!r}")
+                check(f"B {attr} 竖直墨迹中心未动（±3px）",
+                      abs(cy - target_y) <= 3,
+                      f"cy={cy:.1f} target={target_y:.1f} h={combo.height()}")
+                continue
             check(f"A {attr} 文字水平居中（±2.5px）",
                   abs(cx - target_x) <= 2.5,
                   f"text={text!r} ink={box} cx={cx:.1f} target={target_x:.1f} "
@@ -139,8 +160,8 @@ def main() -> int:
             edit = combo.lineEdit()
             if combo.isEditable() and edit is not None:
                 editable_align[attr] = (int(edit.alignment().value),
-                                        int(Qt.AlignmentFlag.AlignCenter.value))
-        check("C 三个可编辑框的 QLineEdit 已 AlignCenter",
+                                        int(Qt.AlignmentFlag.AlignLeft.value))
+        check("C 三个可编辑框的 QLineEdit 已是 AlignLeft",
               len(editable_align) == 3
               and all(a == b for a, b in editable_align.values()),
               str(editable_align))
@@ -162,11 +183,13 @@ def main() -> int:
                   not soc.property("centerText"),
                   f"property={soc.property('centerText')!r}")
             box = _ink_box(soc, soc.currentText())
-            target_x = soc.width() / 2.0
+            target_x = ((1.0 + soc.width() - CHEVRON_INK_INSET) / 2.0
+                        if getattr(soc, "_arrows", True)
+                        else soc.width() / 2.0)
             # ⚠️ 2026-11-29 起 SOC 来源也统一居中了（_center_all_values），
-            # 判据从"仍左对齐"改成"也落在整框中线"—— 这条用**渲染差分**量，
-            # 与 selftest 的列扫描不同源，能互相印证。
-            check("D2 SOC 来源文字也在整框中线（±2.5px）",
+            # 判据从"仍左对齐"改成"也落在「左内缘↔箭头墨迹」的中线"（第三版
+            # 口径）—— 这条用**渲染差分**量，与 selftest 的列扫描不同源，能互相印证。
+            check("D2 SOC 来源文字也在左缘↔箭头的中线（±2.5px）",
                   box is not None
                   and abs((box[0] + box[2]) / 2.0 - target_x) <= 2.5,
                   f"ink={box} target_center={target_x:.1f} "
