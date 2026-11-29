@@ -1927,14 +1927,14 @@ class SettingsDialog(QDialog):
         self._label_w = widest
         for label in labels:
             label.setFixedWidth(widest)
-            # ⛔⛔ 2026-11-29 第七轮：**右对齐必须在这里再设一次**。
+            # ⛔⛔ 2026-11-29 第八轮：**左对齐必须在这里再设一次**。
             #    这条函数是"建完表后统一收口"的，而此刻 `_label` 运行时
             #    `self._label_w` 还是 0（见 __init__ 里 `self._label_w = 0`
             #    之后才建表），所以 `_label` 里那个 if 分支**根本没执行**，
-            #    只靠它是无效的 —— 实测改完 gap 仍是 87px。
+            #    只靠它是无效的 —— 第六轮实测改完 gap 仍是 87px 就是这个原因。
             #    ⚠️ 两处都要设：`_label` 里那次服务"宽度已知后新建的标签"，
             #       这里服务"建表时生成的整批"。少任一处就有一半行对不齐。
-            label.setAlignment(Qt.AlignmentFlag.AlignRight
+            label.setAlignment(Qt.AlignmentFlag.AlignLeft
                                | Qt.AlignmentFlag.AlignVCenter)
 
     def _request_close(self) -> None:
@@ -4972,29 +4972,34 @@ class SettingsDialog(QDialog):
             # ⛔ setFixedWidth 而不是 setMinimumWidth：最小宽只保证"不被压扁"，
             #    标签仍按自己的 sizeHint 摆，gap 照样逐行不同（就是老毛病）。
             label.setFixedWidth(_w)
-            # ⛔⛔ 2026-11-29 第七轮（用户图 4/图 5「这些后面一个文字和框之间的
-            #    距离还是没有和前面一个那样保持统一」）——**必须右对齐**。
+            # ⛔⛔ 2026-11-29 第八轮（用户截图「这些地方文字要左边对齐啊」）
+            #     ——**必须左对齐**，文字左缘排出同一条竖线。
             #
-            #    定宽只解决了"标签控件占满列"，但文字在控件里仍是左对齐：
-            #    「文字右缘 → 框」= 固定宽 − 文字宽 + hspacing，**随文字长短变**。
-            #    真面板实测（devtools/_probe_g7_labelalign.py）：
-            #        主题(34)            → 98px   ★
-            #        模组个数(68)         → 62px
-            #        电压数据行数(102)     → 30px
-            #        模组温度采集数(119)   → 13px
-            #    最大差 87px —— 就是用户圈的那条"不统一"。
+            #    第七轮曾改右对齐，理由是让"文字右缘 → 框"的 gap 恒等于
+            #    hspacing(10px)。代价是**文字左缘随字数参差**：
+            #        主题(34)           文字左缘 88px   ★ 明显右缩
+            #        模组个数(68)        文字左缘 54px
+            #        电压数据行数(102)    文字左缘 20px
+            #        模组温度采集数(119)  文字左缘 3px
+            #    左缘最大差 85px —— 就是用户这次圈出来的那条"没对齐"。
             #
-            #    换成右对齐后文字右缘 = 控件右缘 → gap 恒等于 hspacing(10px)，
-            #    与文字长短**无关**。实测 29 行全部收敛到 8~10px（差 2px，
-            #    残余来自三行走了不同的包装容器），视觉上完全一致。
+            #    ⚠️⚠️ **左缘齐 与 gap 恒定 在定宽标签列里数学上不可兼得**：
+            #         文字左缘齐 → 右缘 = 左缘 + 文字宽 → gap 随文字长短变；
+            #         文字右缘齐 → gap 恒定 → 左缘参差。
+            #    实测两轮数据（devtools/_probe_left_edges.py，29 行）：
+            #         左对齐：左缘差 0px，   gap 差 87px
+            #         右对齐：左缘差 85px，  gap 差 2px
+            #    用户两轮先后点名这两条，最终定的是**左缘优先**
+            #    （"文字要左边对齐"是阅读习惯问题，gap 参差是观感问题）。
+            #    ⛔ 别再翻转回去：翻转一次就必然把另一条重新引爆，
+            #       两轮已经各踩一遍了（第六轮右对齐 → 第八轮左对齐）。
             #
-            #    ⛔ 别以为是"左对齐更符合阅读习惯"就改回去：这张表单是
-            #       「标签列 + 字段列」的**两列对照**，右对齐才让所有框的左缘
-            #       排出同一条隐形对齐线（用户要的就是这个）。历史记录
-            #       （2026-11-28.md:250-252）已证伪 LabelAlignment /
-            #       FieldGrowthPolicy / setMaximumWidth 都改不了字段 x ——
-            #       改文字在定宽控件里的**内部**对齐是唯一零结构改动的解法。
-            label.setAlignment(Qt.AlignmentFlag.AlignRight
+            #    若将来真要做到"左缘齐 且 gap 恒定"，唯一出路是**取消定宽列**
+            #    —— 让每个标签控件 = 自身文字宽、gap 由 hspacing 恒定，
+            #    但那样文字左缘会各不同（又变回"没对齐"），所以做不成。
+            #    真的想彻底解决只能重排成「标签在上、控件在下」的单列布局，
+            #    那是结构性改动，会崩掉大量依赖 LabelRole/FieldRole 的自测。
+            label.setAlignment(Qt.AlignmentFlag.AlignLeft
                                | Qt.AlignmentFlag.AlignVCenter)
         return label
 
