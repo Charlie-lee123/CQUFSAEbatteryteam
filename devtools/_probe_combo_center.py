@@ -2,7 +2,8 @@
 r"""真平台探针：配置卡 7 个下拉框「框内文字水平居中」的像素验收。
 
 判据（写 _check/combo_center_probe.txt）：
-  A 7 个框的**文字墨迹中心**落在「去掉右侧 24px 箭头」的内容区中线 ±4px
+  A 7 个框的**文字墨迹中心**落在「整个框」的中线 ±2.5px
+    （2026-11-29 第二版口径：用户要的是"字符到框左右两缘等距"，箭头只是装饰）
   B 竖直墨迹中心仍落在框高一半 ±3px（不破坏 _fit_text_vertical 的标定）
   C 可编辑框的 QLineEdit 对齐确为 AlignCenter（不可编辑框走计算 padding）
   D 设置面板的 SOC 来源下拉框仍是左对齐（本改动绝不污染全局 QSS）
@@ -32,7 +33,7 @@ import ui_theme
 
 ATTRS = ("cmb_link", "cmb_port", "cmb_baud", "cmb_stopbits",
          "cmb_bytesize", "cmb_parity", "cmb_rx_lines")
-ARROW_W = 24
+ARROW_W = 20
 
 _RESULTS: list[tuple[str, bool, str]] = []
 
@@ -76,7 +77,10 @@ def _ink_box(combo, text: str) -> tuple[int, int, int, int] | None:
     w, h = combo.width(), combo.height()
     xs: list[int] = []
     ys: list[int] = []
-    for x in range(2, max(3, w - 30)):   # 右 30px 是自绘 chevron 区
+    # 右界让开自绘 chevron（墨迹起点 w-14）：取 w-18，
+    # ⛔ 原来写 w-30 是按"文字不会超过内容区"来的；居中到整框之后
+    #    文字右缘能到 w-22，w-30 会把字尾巴切掉、量出偏左的假读数。
+    for x in range(2, max(3, w - 18)):
         for y in range(2, max(3, h - 2)):
             a, b = empty.pixelColor(x, y), full.pixelColor(x, y)
             if (abs(a.red() - b.red()) + abs(a.green() - b.green())
@@ -105,6 +109,11 @@ def main() -> int:
 
         for attr in ATTRS:
             combo = getattr(win, attr)
+            # ⛔ 两行显示的串口框（cmb_port）不参与居中：它一行设备名、一行描述，
+            #    多行左对齐才读得下去，_center_all_values 里也是显式跳过。
+            if getattr(combo, "_two_line", False):
+                print(f"  SKIP  A/B {attr}: 两行显示模式，按设计不居中")
+                continue
             # 串口列表可能为空：给它一段临时文字量墨迹，量完还原。
             text = combo.currentText() or ("COM3" if attr == "cmb_port" else "")
             box = _ink_box(combo, text)
@@ -114,10 +123,10 @@ def main() -> int:
             left, top, right, bottom = box
             cx = (left + right) / 2.0
             cy = (top + bottom + 1) / 2.0
-            target_x = (combo.width() - ARROW_W) / 2.0
+            target_x = combo.width() / 2.0
             target_y = combo.height() / 2.0
-            check(f"A {attr} 文字水平居中（±4px）",
-                  abs(cx - target_x) <= 4,
+            check(f"A {attr} 文字水平居中（±2.5px）",
+                  abs(cx - target_x) <= 2.5,
                   f"text={text!r} ink={box} cx={cx:.1f} target={target_x:.1f} "
                   f"w={combo.width()} style={combo.styleSheet()!r}")
             check(f"B {attr} 竖直墨迹中心未动（±3px）",
@@ -153,10 +162,13 @@ def main() -> int:
                   not soc.property("centerText"),
                   f"property={soc.property('centerText')!r}")
             box = _ink_box(soc, soc.currentText())
-            target_x = (soc.width() - ARROW_W) / 2.0
-            check("D2 SOC 来源文字仍左对齐",
-                  box is not None and box[0] <= 16
-                  and (box[0] + box[2]) / 2.0 < target_x - 15,
+            target_x = soc.width() / 2.0
+            # ⚠️ 2026-11-29 起 SOC 来源也统一居中了（_center_all_values），
+            # 判据从"仍左对齐"改成"也落在整框中线"—— 这条用**渲染差分**量，
+            # 与 selftest 的列扫描不同源，能互相印证。
+            check("D2 SOC 来源文字也在整框中线（±2.5px）",
+                  box is not None
+                  and abs((box[0] + box[2]) / 2.0 - target_x) <= 2.5,
                   f"ink={box} target_center={target_x:.1f} "
                   f"style={soc.styleSheet()!r}")
         dlg.close()

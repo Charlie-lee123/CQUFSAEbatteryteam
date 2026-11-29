@@ -14,7 +14,8 @@
 from __future__ import annotations
 
 from PySide6.QtCore import (
-    QEvent, QLineF, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal,
+    QEvent, QLineF, QMargins, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer,
+    Signal,
 )
 from PySide6.QtGui import (
     QColor, QFontMetrics, QFontMetricsF, QImage, QPainter, QPainterPath, QPen,
@@ -42,6 +43,29 @@ from ui_theme import (
 
 _EDIT_INK_CACHE: dict[tuple, float | None] = {}
 _TEXT_INK_CACHE: dict[tuple, tuple | None] = {}
+def _ink_bias(fm: QFontMetrics, text: str) -> float:
+    """**墨迹**中心相对"按 advance 算出的行盒中心"的横向偏移（正 = 墨迹偏右）。
+
+    ⛔ 只按 ``horizontalAdvance`` 居中会漏掉字形左右 side bearing 的不对称：
+       实测「开屏动画」选 "planB" 时左留白 52 / 右留白 50，补掉这点才齐平。
+
+    ⚠️ **只给不可编辑下拉框用**（文字由 QStyleSheetStyle 按 self.fontMetrics
+       画，度量与绘制同源）。数字框那边不能用：QLineEdit 的行内布局跟
+       ``tightBoundingRect`` 对不上（单字 "0" 报 bias=+0.5，照它挪实测整体
+       左移 2px），所以 ChevronSpinBox 只按 advance 摆。
+    ⚠️ ``tightBoundingRect`` 是**整数**矩形，精度只有 ±0.5px；限幅 ±3px 兜底，
+       真失准时也只会偏 3px，不会把文字推到框外。
+    """
+    if not text:
+        return 0.0
+    adv = fm.horizontalAdvance(text)
+    tight = fm.tightBoundingRect(text)
+    if adv <= 0 or tight.width() <= 0:
+        return 0.0
+    bias = (tight.left() + tight.right() + 1) / 2.0 - adv / 2.0
+    return max(-3.0, min(3.0, bias))
+
+
 def _edit_ink_offset(edit: QLineEdit) -> float | None:
     """行内编辑框里**文字墨迹**的竖直中心（相对编辑框顶部，逻辑像素）。
 
@@ -1366,9 +1390,11 @@ class ChevronComboBox(QComboBox):
         if self.isEditable() and edit is not None:
             edit.setAlignment(Qt.AlignmentFlag.AlignCenter if self._center_text
                               else Qt.AlignmentFlag.AlignLeft)
-        else:
-            self._fit_key = None
-            self._place_edit()
+        self._fit_key = None
+        # ⚠️ 可编辑分支也必须重摆一次：居中要靠 _place_editable 里的
+        #    非对称 textMargins 才能落到**整框**中线（光设 AlignCenter 只到
+        #    内容区中线，偏 ARROW_W/2）。
+        self._place_edit()
 
     def set_two_line_display(self, enabled: bool = True) -> None:
         """开/关**两行显示**（用户 2026-11-26「串口选择区可以两行显示」）。
@@ -1482,7 +1508,19 @@ class ChevronComboBox(QComboBox):
             want = QRect(0, y, max(1, self.width() - self.ARROW_W), edit.height())
             if edit.geometry() != want:
                 edit.setGeometry(want)
+            # ⛔ 编辑框铺满内容区之后，AlignCenter 只是把文字居中在
+            #    ``0..width-ARROW_W``，对**整个框**来说仍偏左 ARROW_W/2
+            #    （用户 2026-11-29「字符距离两侧的距离都要相等」）。
+            #    用**非对称 textMargins** 把文字矩形整体右移半个箭头宽：
+            #    左边距加、右边距减去同样的量 —— 矩形宽度不变，所以长文本的
+            #    可用字符数一字不少（实测 Qt 接受负的右边距，真的会生效）。
+            shift = self.ARROW_W // 2
+            _m = QMargins(shift, 0, -shift, 0)
+            if edit.textMargins() != _m:
+                edit.setTextMargins(_m)
             return
+        if edit.textMargins() != QMargins(0, 0, 0, 0):
+            edit.setTextMargins(0, 0, 0, 0)
         if edit.x() != x or edit.y() != y:
             edit.move(x, y)
 
@@ -1529,17 +1567,44 @@ class ChevronComboBox(QComboBox):
         # 基准（全局 QSS）是上下 6/6；位移 s 要把上下各挪 s：上 6+s、下 6-s
         top = 6 + shift
         bottom = 6 - shift
-        # 水平：默认左对齐（padding-left 8）；setCenterText(True) 的实例按字宽
-        # 算左 padding，把墨迹中心摆到"去掉右侧箭头区"的内容区中线。
-        # ⚠️ 只动 left，上下仍是标定值、右侧 8px 不变。
+        # 水平：默认左对齐（padding-left 8）；setCenterText(True) 的实例把
+        # 墨迹中心摆到**整个框**的中线（见 _centered_left）。
         # ⛔ 这里的 8/8 必须与 ui_theme 的 ``QComboBox, QSpinBox { padding }``
         #    和 EDIT_TARGET_X 三处同步（2026-11-28 收 chrome：12/10 → 8/8）。
-        left = 8
+        # ⚠️ 居中态右 padding 收到 **0**（用户 2026-11-29「字符距离两侧的距离
+        #    都要相等」）：右侧那 8px 会把内容区再压窄，窄框（赛季 82px）就
+        #    装不下"2026"了；视觉上的右侧留白由箭头区（20px）自己提供。
+        left, right = 8, 8
         if self._center_text:
-            text_w = self.fontMetrics().horizontalAdvance(text)
-            left = max(2, int(round((self.width() - self.ARROW_W - text_w) / 2 - 1)))
+            right = 0
+            left = self._centered_left(text)
         self.setStyleSheet(
-            f"QComboBox {{ padding: {top}px 8px {bottom}px {left}px; }}")
+            f"QComboBox {{ padding: {top}px {right}px {bottom}px {left}px; }}")
+
+    def _centered_left(self, text: str) -> int:
+        """算出"字符墨迹在**整个框宽**里左右等距"所需的 ``padding-left``。
+
+        用户 2026-11-29（第二版口径，比 11-28 更严）：「像这样的框里面字符距离
+        两侧的距离都要相等，这明显不相等，别的框也一样」。上一轮把墨迹摆在
+        ``(width - ARROW_W)`` 的内容区中线 —— 数字看着是"居中"的，但对比的是
+        **整个框**的左右两缘，箭头明明只是装饰，却把文字整体挤左了 ARROW_W/2
+        （实测赛季框：左留白 14 / 右留白 33）。
+
+        实测映射（dpr=2 抓图，11 个下拉框全对得上）：``墨迹中心 = 1 + left +
+        字号行盒的中心``，那个 1 是左 1px 描边。令它等于 ``width/2`` 就得到理想值；
+        行盒与墨迹之间那点 side bearing 差值由 _ink_bias 补掉。
+
+        ⛔ 两条硬上限，越界就退回"内容区居中"（宁可略偏也不截字）：
+          · 内容区宽 = ``width - left - ARROW_W - 2``（2 = 左右描边），必须
+            装得下 text_w，否则 QStyleSheetStyle 会把文字省略成"20…"；
+          · 墨迹右端不能钻进 chevron（墨迹起点 ``width - 14``，留 2px）。
+        实测窄框（赛季 82 / SOC 来源 80）刚好落在上限上，仍能等距。
+        """
+        fm = self.fontMetrics()
+        text_w = fm.horizontalAdvance(text)
+        ideal = int(round(self.width() / 2 - 1 - text_w / 2 - _ink_bias(fm, text)))
+        limit = self.width() - text_w - self.ARROW_W - 4
+        return max(2, min(ideal, limit))
 
     def resizeEvent(self, event) -> None:
         # 宿主先 resize，编辑框的坐标才是最终值 —— 这里再摆一次（缓存后很便宜）
@@ -2015,6 +2080,10 @@ class ChevronSpinBox(QSpinBox):
             # 还会再摆回去** —— 只在 resizeEvent 里挪一次压不住。给它挂一个
             # 事件过滤器：样式每挪一次，立刻纠正回来（y 收敛后是空操作）。
             self._edit.installEventFilter(self)
+        # 数值一变就重摆一次：居中态的水平位移是按**当前文字宽度**算的
+        # （见 _place_edit 的 shift 上限），"5" 换成 "12345" 后可用余量变小，
+        # 不重量就会把字顶出编辑框右缘、被裁掉。
+        self.valueChanged.connect(lambda _v: self._place_edit())
 
     def set_arrows_visible(self, visible: bool) -> None:
         """开关上/下 chevron。
@@ -2126,6 +2195,32 @@ class ChevronSpinBox(QSpinBox):
             want = QRect(0, want_y, self.width() - inset, self._edit.height())
             if self._edit.geometry() != want:
                 self._edit.setGeometry(want)
+            # ---- 水平：居中态把文字矩形整体右移半个箭头宽 ----
+            # 用户 2026-11-29（第二版口径）：「像这样的框里面字符距离两侧的距离
+            # 都要相等，这明显不相等，别的框也一样」。编辑框让开箭头后是
+            # ``0..width-ARROW_W``，在里面 AlignCenter 得到的是**内容区**中线，
+            # 对整框来说偏左 ARROW_W/2 = 11px（实测温度行数框：左 13 / 右 36）。
+            # 用非对称 textMargins 补这 11px：左边距 +shift、右边距 -shift，
+            # 矩形宽度不变 ⇒ 长数值的可用字符数一字不少（负右边距实测有效）。
+            # ⛔ 不能改成"编辑框直接摆在 width/2 上"：编辑框右缘一越过
+            #    width-ARROW_W 就把自绘的 chevron 盖掉了。
+            if self._center_text and self._arrows:
+                edit_w = self.width() - self.ARROW_W
+                text_w = self._edit.fontMetrics().horizontalAdvance(
+                    self._edit.text())
+                # shift 的上限还受"文字别顶出编辑框右缘"约束：越界就被裁字。
+                # ⛔ 这里**不加** _ink_bias：实测对下拉框有效、对数字框反而
+                #    整体左移 2px（QLineEdit 的行内布局与 tightBoundingRect
+                #    对不上：单字 "0" 的 tight 偏右 2px，但实际渲染是居中的）。
+                #    数字的字形左右 side bearing 本来就近似对称，纯 advance
+                #    已能让左右留白落在 0~1px 内。
+                shift = max(0, min(self.ARROW_W // 2, (edit_w - text_w) // 2))
+            else:
+                shift = 0
+            _m = QMargins(self.TEXT_MARGIN[0] + shift, 0,
+                          self.TEXT_MARGIN[2] - shift, 0)
+            if self._edit.textMargins() != _m:
+                self._edit.setTextMargins(_m)
             # 居中标记可能与 setGeometry 的时序错开（setCenterText 在布局前调用
             # 时编辑框还是 0 宽）：每次摆完再确认一次对齐，成本可忽略。
             # ⚠️ 走原生 self.alignment()/setAlignment：Qt 在布局周期里可能用

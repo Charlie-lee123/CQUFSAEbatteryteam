@@ -3275,20 +3275,44 @@ def _measure_ink_wide(widget, exclude_right: int = 30) -> tuple:
 def _measure_ink_center(widget) -> float | None:
     """量控件里文字墨迹的水平中心（逻辑像素），量不到返回 None。
 
-    ⚠️ 起点 6px / 终点 width-30px：左边框 1px 描边、右边 30px 自绘 chevron
-    都与背景有色差，会把"墨迹"端点钉死在边框/箭头上（实测假绿/假红根源）。
+    ⛔ **不要**用"扫到 width-30 就停"那种硬窗口（2026-11-29 踩过）：把文字
+    摆到**整框**中线之后，56px 窄框里的字右缘会到 32，早就越过了 26 的扫描
+    上界，量出来的中心恒偏 -3，13 个值框集体假挂。
+    现在改为：整幅扫（左右各让 3px 避开 1px 描边），按"断档 > 1.5px 就分段"
+    切出墨迹段，再剔掉**完全落在 chevron 区**的尾段（自绘 chevron 恒在
+    ``[w-14, w-6]``，而居中后的文字右缘有布局保证 ≤ w-16，两者不重叠）。
     """
     pix = widget.grab()
     dpr = pix.devicePixelRatio() or 1.0
-    img = pix.toImage()
+    from PySide6.QtGui import QImage
+    img = pix.toImage().convertToFormat(QImage.Format.Format_Grayscale8)
     w, h = img.width(), img.height()
+    if img.isNull() or w < 8 or h < 4:
+        return None
+    bits = img.constBits()
+    if bits is None:
+        return None
+    data = bits.tobytes()
+    bpl = img.bytesPerLine()
     y0, y1 = int(h * 0.25), int(h * 0.75)
-    xs = []
-    for x in range(int(6 * dpr), w - int(30 * dpr)):
-        vals = [img.pixelColor(x, y).lightness() for y in range(y0, y1)]
-        if vals and (max(vals) - min(vals)) > 60:
-            xs.append(x)
-    return ((xs[0] + xs[-1] + 1) / 2.0) / dpr if xs else None
+    hot = []
+    for x in range(int(3 * dpr), w - int(3 * dpr)):
+        col = [data[y * bpl + x] for y in range(y0, y1)]
+        if col and (max(col) - min(col)) > 60:
+            hot.append(x)
+    if not hot:
+        return None
+    runs: list[tuple[int, int]] = []
+    start = prev = hot[0]
+    for x in hot[1:]:
+        if x - prev > int(1.5 * dpr):
+            runs.append((start, prev))
+            start = x
+        prev = x
+    runs.append((start, prev))
+    chev_lo = w - int(16 * dpr)          # chevron 墨迹起点再留 2px
+    runs = [r for r in runs if r[1] < chev_lo] or runs[:1]
+    return ((runs[0][0] + runs[-1][1] + 1) / 2.0) / dpr
 
 
 def _assert_switch_hit_geometry(toggle, tag: str) -> None:
@@ -3522,13 +3546,11 @@ def check_customization(app: QApplication) -> None:
             _centers = [_measure_ink_center(ctl) for ctl in _form_ctls]
             assert all(v is not None for v in _centers), \
                 f"串口配置栏里有控件没量到文字墨迹：{_centers}"
-            # 目标 = 去掉右侧箭头区后的内容区中线；字形左右墨迹不完全对称，
-            # 留 4px 容差（真机实测四行都落在 target-2.5~+0.5）。
-            # ⛔ 箭头区宽读常量，别写死：2026-11-28 收 chrome 时它从 24 → 20
-            #    （ui_theme 的 QComboBox::drop-down 与 ChevronComboBox.ARROW_W
-            #    同步），写死会让这条断言整体偏 2px 假挂。
-            from ui_controls import ChevronComboBox as _CB
-            _targets = [(ctl.width() - _CB.ARROW_W) / 2.0 for ctl in _form_ctls]
+            # 目标 = **整个框**的中线（用户 2026-11-29 第二版口径：「字符距离
+            # 两侧的距离都要相等」）。⛔ 别再退回"去掉箭头的内容区中线"：
+            # 箭头只是装饰，按它算等于把文字整体挤左 ARROW_W/2 = 10px。
+            # 字形左右墨迹不完全对称，留 4px 容差（真机实测都落在 ±2.5 内）。
+            _targets = [ctl.width() / 2.0 for ctl in _form_ctls]
             _offsets = [round(c - t, 1) for c, t in zip(_centers, _targets)]
             assert all(abs(o) <= 4 for o in _offsets), \
                 (f"串口配置栏四行参数的文字没居中："
@@ -4113,7 +4135,7 @@ def check_customization(app: QApplication) -> None:
             # 真居中 —— 恰是逐个手写过 setCenterText/setAlignment 的两个；
             # 「开屏动画」偏 -31px、「温度下限」-21.5px、「主题」-19px、
             # 用户截图的「本地」-4px。统一由 _center_all_values 处理。
-            # ⚠️ 判据取「墨迹中心 ↔ 去箭头后的内容区中线」，容差 2.5px：
+            # ⚠️ 判据取「墨迹中心 ↔ **整个框**的中线」，容差 2.5px：
             #    数字框的整数墨迹恒有 -1px 左右的不对称（字形左右 side bearing
             #    不同，纯字体度量无法再优化），真实上限就是 ~1.5。
             if sys.platform == "win32" and \
@@ -4140,12 +4162,12 @@ def check_customization(app: QApplication) -> None:
                     _c = _measure_ink_center(_w)
                     if _c is None:
                         continue
-                    # ⛔ 居中域按**实际有没有箭头**算，不能一律减 ARROW_W：
-                    #    「模组数」set_arrows_visible(False) 把箭头隐藏了，
-                    #    _place_edit 里的 inset 是 0，文字在整个框宽里居中。
-                    #    这里若还减 22 就会把 35.5 判成"应在 25"，假挂。
-                    _aw = _w.ARROW_W if getattr(_w, "_arrows", True) else 0
-                    _target = (_w.width() - _aw) / 2.0
+                    # ⛔ 判据是**整个框**的中线（用户 2026-11-29 第二版口径）：
+                    #    「字符距离两侧的距离都要相等」。别再减 ARROW_W ——
+                    #    那是上一轮的"内容区中线"，箭头只是装饰，按它算等于
+                    #    默认接受文字整体偏左 10~11px（正是用户这次指出的问题）。
+                    #    无箭头的框（模组数）两种算法本来就一致。
+                    _target = _w.width() / 2.0
                     if abs(_c - _target) > 2.5:
                         _bad.append((_nm, round(_c, 1), round(_target, 1)))
                 assert not _bad, \
@@ -4286,8 +4308,14 @@ def check_customization(app: QApplication) -> None:
             def vertical_gaps(widget) -> tuple | None:
                 """文字墨迹到上下边框的留白（逻辑 px）。
 
-                只扫左侧 45% 宽：右边那 22~24px 是自绘 chevron，它的墨迹几乎占满
+                只扫左边一段：右边那 22px 是自绘 chevron，它的墨迹几乎占满
                 整个内高，混进来量到的就不是文字了（探针第一版就踩了这个坑）。
+                ⛔ 右界要写"让开 chevron"的**绝对量**（w-18），不能写
+                "左侧 45%"（2026-11-29 踩过）：文字摆到整框中线后，56px 窄框
+                里的字中心落在 28 = 恰好越过了 45%=25，只剩 1 列墨迹被当成
+                "文字"，量出上 10.5 / 下 20.0 的假红。而文字右缘有布局保证
+                ≤ w-22（数字框）/ w-23（下拉框），chevron 墨迹起点 w-14，
+                取 w-18 两边都留 4px 余量。
                 """
                 dpr = widget.devicePixelRatioF()
                 image = _QImage(int(widget.width() * dpr), int(widget.height() * dpr),
@@ -4296,7 +4324,8 @@ def check_customization(app: QApplication) -> None:
                 image.fill(0)
                 widget.render(image)
                 border = max(1, int(round(1 * dpr)))
-                x_end = max(border + 3, int(image.width() * 0.45))
+                # 扫描区右界：让开右侧 chevron（见 docstring 的推导）
+                x_end = max(border + 3, image.width() - int(18 * dpr))
 
                 def luma(c):
                     return 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
