@@ -3531,8 +3531,13 @@ def check_customization(app: QApplication) -> None:
 
         # ---- 0c) 串口配置栏四行参数的文字中心要对齐（2026-11-25 用户点名居中）----
         # 旧版这里钉"文字左端对齐"；用户改成"框里的字居中"后，7 个配置 combo
-        # 都打了 setCenterText(True)：不可编辑框走计算 padding-left，可编辑框
-        # 走 QLineEdit.AlignCenter。判据随之改成"墨迹中心落在内容区中线"。
+        # 都打了 setCenterText(True)：不可编辑框走计算 padding-left。
+        # ⛔⛔ **可编辑框不参与居中**（用户 2026-11-29 第三轮「居中不包括这个」
+        #    → 拍板「所有可打字框都不居中」）：``cmb_baud`` / ``cmb_rx_lines``
+        #    都是可编辑的（能直接敲波特率、敲保留行数），它们必须**左对齐**
+        #    —— 删空时框里只剩一个 chevron，打字时字符从光标两侧长、居中会
+        #    逐字乱跳。判据因此拆成两半：可编辑框断"墨迹贴着左内边距"，
+        #    不可编辑框断"墨迹落在整框中线"。
         # 编辑框位置只在 Move/Resize 时纠，先主动 _place_edit() 一次。
         if sys.platform == "win32" and \
                 os.environ.get("QT_QPA_PLATFORM") != "offscreen":
@@ -3550,12 +3555,26 @@ def check_customization(app: QApplication) -> None:
             # 两侧的距离都要相等」）。⛔ 别再退回"去掉箭头的内容区中线"：
             # 箭头只是装饰，按它算等于把文字整体挤左 ARROW_W/2 = 10px。
             # 字形左右墨迹不完全对称，留 4px 容差（真机实测都落在 ±2.5 内）。
-            _targets = [ctl.width() / 2.0 for ctl in _form_ctls]
-            _offsets = [round(c - t, 1) for c, t in zip(_centers, _targets)]
-            assert all(abs(o) <= 4 for o in _offsets), \
-                (f"串口配置栏四行参数的文字没居中："
-                 f"centers={[round(v, 1) for v in _centers]} "
-                 f"offsets={_offsets}")
+            # ⚠️ 可编辑框跳过这条，单独断"左对齐"（见上一条注释）。
+            _bad = []
+            for _ctl, _c in zip(_form_ctls, _centers):
+                if _ctl.isEditable():
+                    # 左对齐：墨迹起点应落在 ``EDIT_TARGET_X(7) + 行盒内移(≈2)``
+                    # = 9px 附近。这里量的是**中心**，所以换算成"中心 − 半个
+                    # 字宽"来比；字宽用控件自己的度量取，容差 4px 兜 side bearing。
+                    _tw = _ctl.fontMetrics().horizontalAdvance(_ctl.currentText())
+                    _left = _c - _tw / 2.0
+                    if abs(_left - 9.0) > 4.0:
+                        _bad.append(("editable-left", _ctl.currentText(),
+                                     round(_left, 1)))
+                    continue
+                if abs(_c - _ctl.width() / 2.0) > 4:
+                    _bad.append(("not-centered", round(_c, 1),
+                                 round(_ctl.width() / 2.0, 1)))
+            assert not _bad, \
+                (f"串口配置栏的文字位置不对（可编辑框该左对齐、"
+                 f"不可编辑框该在整框中线）：centers="
+                 f"{[round(v, 1) for v in _centers]} bad={_bad}")
 
         # （"点行标签不该切换开关"的回归放在 3) 段的开关循环里，与"按下即翻转"
         #   一起测 —— 那里本来就有每个开关的引用，不必再开一次面板。）
@@ -4155,6 +4174,13 @@ def check_customization(app: QApplication) -> None:
                 _bad = []
                 for _nm, _w in _center_boxes:
                     if getattr(_w, "_two_line", False):
+                        continue
+                    # ⛔⛔ 可编辑框（能直接打字的）**不参与居中**（用户 2026-11-29
+                    #    第三轮「居中不包括这个」→ 拍板「所有可打字框都不居中」）：
+                    #    车号 / 波特率 / 保留行数 删空时只剩一个 chevron，打字时
+                    #    字符从光标两侧长、居中会逐字乱跳。它们左对齐是对的，
+                    #    别在这里断言居中（否则假挂）。
+                    if _w.isEditable() if hasattr(_w, "isEditable") else False:
                         continue
                     if hasattr(_w, "_place_edit"):
                         _w._place_edit()

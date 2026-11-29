@@ -1379,21 +1379,28 @@ class ChevronComboBox(QComboBox):
     def setCenterText(self, enabled: bool = True) -> None:
         """只把**本实例**的框内文字水平居中，不影响其它下拉框。
 
-        可编辑框的文字在内部 QLineEdit 里，QSS 的 ``text-align`` 对它无效，
-        直接给 lineEdit 设对齐；不可编辑框的文字由 QStyleSheetStyle 画，
-        Qt 6.12 + Fusion 下 ``text-align`` 实测**完全不起作用**（只有
-        ``padding-left`` 能挪文字），所以按字宽算一条左 padding 居中，
-        上下 padding 仍由 _fit_text_vertical 按实测墨迹标定，绝不改动。
+        ⛔⛔ **可编辑框（能直接打字的）一律不居中**（用户 2026-11-29 第三轮：
+            「居中不包括这个」，随后拍板「所有可打字框都不居中」）。
+            原因：可编辑框里的文字是**会变的**——删空时框里一片空白、只剩
+            右边一个 chevron，看着就是个空框；打字时字符从光标处往两边长，
+            居中会让每敲一个字整行文字左右乱跳。而不可编辑框的文字是固定
+            选项，居中才稳。所以这里对 ``isEditable()`` 的实例**直接返回**，
+            把 ``_center_text`` 强制为 False（连同 lineEdit 的 AlignLeft 一起），
+            调用方无需判断——``_center_all_values()`` 照样扫全部值框。
+
+        不可编辑框的文字由 QStyleSheetStyle 画，Qt 6.12 + Fusion 下
+        ``text-align`` 实测**完全不起作用**（只有 ``padding-left`` 能挪文字），
+        所以按字宽算一条左 padding 居中，上下 padding 仍由
+        _fit_text_vertical 按实测墨迹标定，绝不改动。
         """
-        self._center_text = bool(enabled)
+        editable = self.isEditable()
+        self._center_text = bool(enabled) and not editable
         edit = self.lineEdit()
-        if self.isEditable() and edit is not None:
-            edit.setAlignment(Qt.AlignmentFlag.AlignCenter if self._center_text
-                              else Qt.AlignmentFlag.AlignLeft)
+        if editable and edit is not None:
+            # 可编辑：强制左对齐（居中态也要清掉，否则上一次留下的 AlignCenter
+            # 还在 —— 例如车号框在别处被 setAlignment 过）。
+            edit.setAlignment(Qt.AlignmentFlag.AlignLeft)
         self._fit_key = None
-        # ⚠️ 可编辑分支也必须重摆一次：居中要靠 _place_editable 里的
-        #    非对称 textMargins 才能落到**整框**中线（光设 AlignCenter 只到
-        #    内容区中线，偏 ARROW_W/2）。
         self._place_edit()
 
     def set_two_line_display(self, enabled: bool = True) -> None:
@@ -1498,27 +1505,18 @@ class ChevronComboBox(QComboBox):
         if offset is not None:
             y = round(self.height() / 2.0 - offset)
             y = max(0, min(self.height() - edit.height(), y))
-        # 居中态：编辑框必须**铺满内容区**（左右各让到边界）。
-        # ⛔ 左对齐时编辑框只铺到 EDIT_TARGET_X 起、右端按原生尺寸收在半途
-        #    （实测车号框：edit x=7 w=62，内容域是 0..80）—— 在这种"半截"
-        #    矩形里 AlignCenter，中心落在 38 而不是 40，看着还偏 2px
-        #    （用户 2026-11-29 的「正中心」就是要求这条）。所以居中时把
-        #    编辑框撑到 0..width-ARROW_W，让它自己的居中对齐与框的中线重合。
-        if self._center_text:
-            want = QRect(0, y, max(1, self.width() - self.ARROW_W), edit.height())
-            if edit.geometry() != want:
-                edit.setGeometry(want)
-            # ⛔ 编辑框铺满内容区之后，AlignCenter 只是把文字居中在
-            #    ``0..width-ARROW_W``，对**整个框**来说仍偏左 ARROW_W/2
-            #    （用户 2026-11-29「字符距离两侧的距离都要相等」）。
-            #    用**非对称 textMargins** 把文字矩形整体右移半个箭头宽：
-            #    左边距加、右边距减去同样的量 —— 矩形宽度不变，所以长文本的
-            #    可用字符数一字不少（实测 Qt 接受负的右边距，真的会生效）。
-            shift = self.ARROW_W // 2
-            _m = QMargins(shift, 0, -shift, 0)
-            if edit.textMargins() != _m:
-                edit.setTextMargins(_m)
-            return
+        # ⛔⛔ 可编辑框**不做水平居中**（用户 2026-11-29 第三轮「居中不包括这个」，
+        #    随后拍板「所有可打字框都不居中」）：
+        #      · 删空时框里一片空白、只剩右边一个 chevron，就是个空框；
+        #      · 打字时字符从光标两侧长，居中会让整行文字逐字左右乱跳。
+        #    所以这里只摆**垂直**（按实测墨迹居中，见 _edit_ink_offset），
+        #    水平一律回到 EDIT_TARGET_X 左对齐。
+        # ⚠️ 上一轮为居中而写的两件事必须**一并撤回**，否则会残留：
+        #    ① 把编辑框撑满 ``0..width-ARROW_W``（左对齐态编辑框本就该只从
+        #       EDIT_TARGET_X 起，撑满是"半截矩形里居中"的配套动作）；
+        #    ② 非对称 ``textMargins(shift, 0, -shift, 0)``（那是把文字整体
+        #       右移半个箭头宽的补丁）—— 必须清回 0，否则光标起点也被右移，
+        #       文字看着仍然不贴左。
         if edit.textMargins() != QMargins(0, 0, 0, 0):
             edit.setTextMargins(0, 0, 0, 0)
         if edit.x() != x or edit.y() != y:

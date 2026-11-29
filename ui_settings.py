@@ -3778,6 +3778,14 @@ class SettingsDialog(QDialog):
           · ``ChevronSpinBox`` —— 文字在内部 QLineEdit，吃原生 setAlignment；
           · ``countEdit``（电芯个数/温度采集个数）—— 本来就是居中的
             （见 _build_module_row），重复设不会出错但没必要。
+
+        ⛔⛔ **可编辑框（能直接打字的）不参与居中**（用户 2026-11-29 第三轮
+            「居中不包括这个」，随后拍板「所有可打字框都不居中」）：
+            车号 / 波特率 / 保留行数 这类框删空时只剩一个 chevron，看着像空框；
+            打字时字符从光标两侧长，居中会让整行逐字乱跳。排除动作在
+            ``ChevronComboBox.setCenterText`` 内部完成（见到 ``isEditable()``
+            就把 ``_center_text`` 强制 False），所以这里**不必**逐个判断 ——
+            新加的可编辑框自动跟着不居中。
         """
         from ui_controls import ChevronComboBox as _CB
         from ui_controls import ChevronSpinBox as _SB
