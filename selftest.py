@@ -4023,17 +4023,34 @@ def check_customization(app: QApplication) -> None:
                 (f"按钮网格高度 {_grid_widget.height()} ≠ 网格真实需求 "
                  f"{_grid_widget._grid.sizeHint().height()}")
 
-            # 5c) 2026-11-29 第十轮（用户截图 #4「就算要对齐，这些开关距离字符
-            #     还是有点远了」）：轨道贴右缘后，**文字右缘 → 轨道左缘必须恒等于
-            #     ``Switch.GAP_PX``**，与标签长短无关。
-            #     ⛔ 这条是本轮最容易回归的一处：以前文字左对齐、宽度由该列决定，
-            #        实测 32(显示时间戳) / 47 / 62 / 77 / 81(DLC) —— 同一片区域里
-            #        五个间距，用户一眼就看出"远了"。正解是让文字**右对齐**到
-            #        「轨道左缘 − GAP_PX」，同列同宽 → 间距恒定。
-            #     ⚠️ 只量真正的"贴右缘 + 文字在前"态；定制区那些不带文字的开关
-            #        没有这段几何，跳过。
+            # 5c) 2026-11-29 第十一轮定案（用户截图 #7「这些字还是要左端对齐的，
+            #     可以调整一下顺序，方便对齐」）：文字改回**左端对齐**，轨道仍
+            #     贴右缘。于是「文字右缘 → 轨道左缘」= GAP_PX + Δ，
+            #     Δ = 本列最宽文字 − 本项文字（同一列里 Δ ≤ 33px，实测）。
+            #
+            #     ⛔ 别再断言"间隙恒等于 GAP_PX"：那是第十轮的**右对齐**口径，
+            #        与"左缘齐"在这个结构里**数学上互斥** ——
+            #        列宽固定(= 本列最宽文字 + GAP + 轨道宽) + 轨道贴右缘，
+            #        文字左缘齐 ⇒ 右缘必然随文字长短漂 → 间隙跟着变。
+            #        用户两轮各点名一条，最终定的是**左缘优先**
+            #        （阅读习惯 > 观感），别再翻回去。
+            #
+            #     断言三条（合起来才钉得住）：
+            #       ① 每列所有开关的**文字起笔 x 相同**（用户要的左缘对齐）；
+            #       ② 每颗的间隙逐颗 = GAP + Δ（把 Δ 算出来核对，不写死上限）；
+            #       ③ 每列**最宽那颗**的间隙正好 = GAP
+            #          （证明 COLUMN_SLACK 确实归零，没有白留的 6px）。
             from ui_controls import Switch as _SwCls
-            _gap_bad = []
+            _key_col = {}
+            for _gname, _items in _grid_widget._groups.items():
+                for _idx, (_k, _lab) in enumerate(_items):
+                    _key_col[_k] = _idx % max(1, _cols)
+            _col_w: dict[int, float] = {}
+            for _k, _sw in _grid_widget.switches.items():
+                _c = _key_col.get(_k, 0)
+                _col_w[_c] = max(_col_w.get(_c, 0.0), _sw._text_w())
+            _col_start: dict[int, set] = {}
+            _gap_bad, _flat_bad = [], []
             for _key, _sw in _grid_widget.switches.items():
                 if not (getattr(_sw, "_text_first", False)
                         and getattr(_sw, "_track_right", False)):
@@ -4044,14 +4061,26 @@ def check_customization(app: QApplication) -> None:
                 _tl, _av = _sw._text_area(_tr)
                 if _av <= 0:
                     continue      # 该列窄到放不下文字，由 sizeHint 保底
-                _text_right = _tl + _av
-                _gap = _tr.left() - _text_right
-                if abs(_gap - _sw.GAP_PX) > 1.0:
-                    _gap_bad.append((_key, round(_gap, 1)))
+                _c = _key_col.get(_key, 0)
+                _col_start.setdefault(_c, set()).add(
+                    round(_sw.mapTo(_grid_widget, QPoint(0, 0)).x() + _tl, 1))
+                _delta = round(_col_w.get(_c, 0.0) - _sw._text_w(), 1)
+                _gap = _tr.left() - (_tl + _av)
+                if abs(_gap - (_sw.GAP_PX + _delta)) > 1.0:
+                    _gap_bad.append((_key, round(_gap, 1), _delta))
+                if _delta <= 0.5 and abs(_gap - _sw.GAP_PX) > 1.0:
+                    _flat_bad.append((_key, round(_gap, 1)))
+            for _c, _xs in sorted(_col_start.items()):
+                assert len(_xs) == 1, \
+                    (f"第 {_c} 列的开关文字左缘不齐（用户要左端对齐）："
+                     f"{sorted(_xs)}")
             assert not _gap_bad, \
-                ("这些开关的文字离轨道不是 GAP_PX（用户「距离字符还是有点远」）："
-                 f"{_gap_bad}（应恒为 {_SwCls.GAP_PX}）")
-            # 且文字右缘不能越过轨道左缘（右对齐实现错位时最先坏的就是这条）
+                ("这些开关的间隙 ≠ GAP_PX + Δ（Δ = 本列最宽 − 本项）："
+                 f"{_gap_bad}（GAP_PX={_SwCls.GAP_PX}）")
+            assert not _flat_bad, \
+                ("每列最宽的那颗开关，文字右缘到轨道应当正好是 GAP_PX"
+                 f"（COLUMN_SLACK 必须为 0）：{_flat_bad}")
+            # 且文字右缘不能越过轨道左缘（换行/对齐算错时最先坏的就是这条）
             for _key, _sw in _grid_widget.switches.items():
                 if not (getattr(_sw, "_text_first", False)
                         and getattr(_sw, "_track_right", False)):
@@ -4063,6 +4092,164 @@ def check_customization(app: QApplication) -> None:
                 assert _av <= 0 or _tl + _av <= _tr.left() + 0.5, \
                     (f"{_key} 的文字压到了轨道上：文字右缘 "
                      f"{round(_tl + _av, 1)} > 轨道左缘 {round(_tr.left(), 1)}")
+
+            # ---- 5d) 第十一轮（用户九张截图）的逐条判据 ----
+            from PySide6.QtWidgets import QFormLayout as _QFL
+            from PySide6.QtWidgets import QWidget as _QW
+
+            def _row_index(label_text: str) -> int:
+                """按**行标签文字**找 form 行号；找不到返回 -1。"""
+                for _i in range(dialog.form.rowCount()):
+                    _it = dialog.form.itemAt(
+                        _i, _QFL.ItemRole.LabelRole)
+                    if _it is not None and _it.widget() is not None \
+                            and _it.widget().text() == label_text:
+                        return _i
+                return -1
+
+            # 5d-1) 截图 #1「还是让温度范围和电压范围的框对齐吧」：
+            #   「电压范围」「温度范围」两行的**两只数字框必须落在同一组 x 上**。
+            #   病根不是框本身（都是 _spin_w_noarrow=78、位置也对），而是框后
+            #   那枚单位小字：mV 26px / ℃ 19px，7px 差顺着 [框][4][单位][10][~]
+            #   传下去，第二只框整只左移 7px。
+            #   解法在 _build_custom_section：合并行的单位小字**跨行统一宽度**。
+            #   ⛔ 别改回"行内统一"：那样每行自洽（[26,26]/[19,19]）却仍差 7px。
+            def _range_geometry(label_text: str):
+                _r = _row_index(label_text)
+                assert _r >= 0, f"找不到「{label_text}」行"
+                _fi = dialog.form.itemAt(_r, _QFL.ItemRole.FieldRole)
+                _holder = _fi.widget() if _fi is not None else None
+                assert _holder is not None, f"「{label_text}」行没有字段容器"
+                _boxes, _units = [], []
+                for _w in _holder.findChildren(_QW):
+                    if type(_w).__name__ == "ChevronSpinBox":
+                        _x = _w.mapTo(dialog, QPoint(0, 0)).x()
+                        _boxes.append((_x, _x + _w.width()))
+                    elif type(_w).__name__ == "QLabel" \
+                            and _w.text().strip() in ("mV", "℃"):
+                        _units.append(_w.width())
+                return _boxes, _units
+
+            _vb, _vu = _range_geometry("电压范围")
+            _tb, _tu = _range_geometry("温度范围")
+            assert len(_vb) == 2 and len(_tb) == 2, \
+                f"范围行应有 2 只数字框：电压 {_vb} / 温度 {_tb}"
+            assert _vb == _tb, \
+                (f"电压/温度范围的框没对齐（用户截图 #1）："
+                 f"电压 {_vb} / 温度 {_tb}")
+            assert len(_vu) == 2 and len(_tu) == 2 and _vu[0] == _tu[0], \
+                (f"两行的单位小字不同宽 —— 它会把右侧那只框挤偏："
+                 f"电压 {_vu} / 温度 {_tu}")
+
+            # 5d-2) 截图 #2「秒写成S」：历史采样间隔的框外单位是拉丁 "S"。
+            _s_labels = [w for w in dialog.findChildren(_QW)
+                         if type(w).__name__ == "QLabel"
+                         and w.text().strip() == "S"
+                         and w.parentWidget() is not None
+                         and any(type(c).__name__ == "ChevronComboBox"
+                                 for c in w.parentWidget().children())]
+            assert _s_labels, "历史采样间隔的单位不是「S」（用户截图 #2）"
+
+            # 5d-3) 截图 #3「这应该是电芯个数和温度采集个数」：
+            #   Module 行的小字恢复完整量词。⛔ 别再缩成「电芯数/温度数」。
+            #   ⚠️ 逐模组行**只在选了车号时才建**（用户 2026-11-21「没有选择车号
+            #      就不显示」），没选车时面板上根本没有这些标签 —— 那种情况下改为
+            #      核对**构造点的字面量**（`_rebuild_module_rows` 里传给
+            #      `_make_count_field` 的 prefix 就是上屏小字），断言同样有效。
+            if dialog._module_rows:
+                _mod_txts = {w.text() for w in dialog.findChildren(_QW)
+                             if type(w).__name__ == "QLabel"}
+                assert "电芯个数" in _mod_txts and "温度采集个数" in _mod_txts, \
+                    (f"Module 行的量词文案不对（用户截图 #3）："
+                     f"{sorted(_mod_txts)[:8]}")
+            else:
+                _mod_consts = [c for c in
+                               dialog._rebuild_module_rows.__code__.co_consts
+                               if isinstance(c, str)]
+                assert ("电芯个数" in _mod_consts
+                        and "温度采集个数" in _mod_consts), \
+                    (f"逐模组行的小字又缩写了（用户截图 #3 要完整量词）："
+                     f"{_mod_consts}")
+
+            # 5d-4) 截图 #6「这个显示完全啊，最大化后暂停行数」：
+            #   注册表 label 与合并行小字必须**逐字一致**，且上屏后没被裁。
+            import customization as _cz
+            _pmax = [s for s in _cz.specs()
+                     if s["key"] == "pause_snap_lines_max"]
+            assert _pmax and _pmax[0]["label"] == "最大化后暂停行数", \
+                f"注册表 label 仍是缩写：{_pmax[0]['label'] if _pmax else '?'}"
+            _pmax_lbl = [w for w in dialog.findChildren(_QW)
+                         if type(w).__name__ == "QLabel"
+                         and w.text() == "最大化后暂停行数"]
+            assert _pmax_lbl, "「最大化后暂停行数」没有出现在面板上"
+            _pl = _pmax_lbl[0]
+            assert _pl.width() >= _pl.sizeHint().width(), \
+                (f"「最大化后暂停行数」被裁：宽 {_pl.width()} < "
+                 f"需要 {_pl.sizeHint().width()}")
+
+            # 5d-5) 截图 #4「这些链接要显示完全，显示不下的可以显示两行」：
+            #   三处路径（日志 / 接收历史 / 会话数据库）用 _PathLabel：
+            #   放不下就折**两行**，且折行后不许丢字符（最多尾部省略）。
+            _paths = [w for w in dialog.findChildren(_QW)
+                      if type(w).__name__ == "_PathLabel"]
+            assert len(_paths) == 3, f"应有 3 个路径标签，实得 {len(_paths)}"
+            for _w in _paths:
+                _shown = _w.text()
+                _lines = _shown.count("\n") + 1
+                assert _lines <= _w.MAX_LINES, \
+                    (f"路径折了 {_lines} 行（上限 {_w.MAX_LINES}）："
+                     f"{_w._full}")
+                if "…" not in _shown:
+                    assert _shown.replace("\n", "") == _w._full, \
+                        (f"路径显示不完整：{_shown!r} ≠ {_w._full!r}")
+
+            # 5d-6) 截图 #5「设置界面的宽还可以继续缩窄」：
+            #   面板下限不许再被「日志」那一行四颗并排按钮顶住
+            #   （并排时 = 4×129 + 3×8 = 540 → 面板 600）。
+            #   两条：① 四颗导出按钮必须**分两排**（田字）；② 表单最小宽 ≤ 430。
+            _bl, _bc = dialog.btn_export_log, dialog.btn_export_csv
+            _y1 = _bl.mapTo(dialog, QPoint(0, 0)).y()
+            _y2 = _bc.mapTo(dialog, QPoint(0, 0)).y()
+            assert _y2 > _y1, \
+                (f"四颗导出按钮又并回一行了（面板会被顶到 600）："
+                 f"导出日志 y={_y1} / 数据 CSV y={_y2}")
+            assert _bl.mapTo(dialog, QPoint(0, 0)).x() == \
+                _bc.mapTo(dialog, QPoint(0, 0)).x(), \
+                "导出按钮两排的左缘没对齐（四颗必须等宽）"
+            assert dialog.form.minimumSize().width() <= 430, \
+                (f"表单最小宽 {dialog.form.minimumSize().width()} > 430 —— "
+                 f"面板又变宽了（用户截图 #5 要更窄）")
+
+            # 5d-7) 截图 #9「这个放到显示时间戳的上方」：
+            #   「高亮异常数据」必须排在「时间戳显示」那一排**上面**。
+            def _member_y(key: str) -> int:
+                _lbl, _wid = dialog._custom_rows[key]
+                return _wid.mapTo(dialog, QPoint(0, 0)).y()
+
+            assert _member_y("highlight_errors") < _member_y("stamp_show_year"), \
+                ("「高亮异常数据」应排在「时间戳显示」上方（用户截图 #9）："
+                 f"{_member_y('highlight_errors')} vs "
+                 f"{_member_y('stamp_show_year')}")
+
+            # 5d-8) 截图 #8「这个在一排里面均匀排布」：MCP 那一行三件东西
+            #   之间与行尾各有一枚**等权** stretch（三处空白近似等宽）。
+            _mcp_row = dialog.btn_mcp_manual.parentWidget().layout()
+            _st = [i for i in range(_mcp_row.count())
+                   if _mcp_row.itemAt(i).spacerItem() is not None]
+            assert len(_st) == 3, \
+                (f"MCP 行应有 3 枚 stretch（三件东西均分），实得 {_st}")
+            _xs = []
+            for _i in range(_mcp_row.count()):
+                _it = _mcp_row.itemAt(_i)
+                if _it.widget() is not None:
+                    _x = _it.widget().mapTo(
+                        dialog.btn_mcp_manual.parentWidget(), QPoint(0, 0)).x()
+                    _xs.append((_x, _x + _it.widget().width()))
+            _xs.sort()
+            _blanks = [_xs[1][0] - _xs[0][1], _xs[2][0] - _xs[1][1],
+                       dialog.btn_mcp_manual.parentWidget().width() - _xs[2][1]]
+            assert max(_blanks) - min(_blanks) <= 10, \
+                (f"MCP 行三处空白不等宽（用户要均匀）：{_blanks}")
 
             # ---- 6) 本轮的用户要求：字段对齐 / 输入框内文字上下留白一致 /
             #         滚轮不许改数字 ----
@@ -4111,6 +4298,11 @@ def check_customization(app: QApplication) -> None:
                         break
                 assert _holder is not None, (
                     f"合并行「{_label_text}」没有字段容器（按行标签反查失败）")
+                # 2026-11-29 第十一轮：「界面材质」已从并行拆回**独立一行**
+                # （并排时它和「主题」一起把面板顶到 442），组里只剩它自己 ——
+                # 这种单成员"组"没有横向排布可量，跳过。
+                if len(_members) < 2:
+                    continue
                 # ⚠️ 有的合并行会按当前车辆状态**整行隐藏**（「电压/温度数据行数」
                 #    没选车时就藏，见 _sync_row_hint_widgets）——隐藏行的几何没有
                 #    意义（实测左缘量到 24），跳过不判。
@@ -4241,12 +4433,20 @@ def check_customization(app: QApplication) -> None:
             for name, w in appear:
                 assert w.width() == _expected_w[name], \
                     f"{name}下拉框宽 {w.width()} ≠ 应为 {_expected_w[name]}"
-            # 2026-11-28「不要考虑上下对齐了」：主题与开屏动画不再要求右缘齐。
-            # 只钉「界面材质排在主题右边、同属一行」。
-            _theme_right = left_x(dialog.cmb_theme) + dialog.cmb_theme.width()
-            assert left_x(dialog.cmb_material) > _theme_right, \
-                (f"界面材质没有排到主题右边（应同属一行）："
-                 f"{left_x(dialog.cmb_material)} vs {_theme_right}")
+            # 2026-11-29 第十一轮（用户截图 #5「我觉得设置界面的宽还可以继续缩窄」）：
+            # 「主题」与「界面材质」**拆回两行**了。并行时这一行的字段宽 =
+            #   110 + 10 + 70 + 10 + 110 = 310，加标签列 122 + 间距 10 = **442**，
+            # 与「电压/温度数据行数」并列成为面板 510 的成因；拆开后各 242。
+            # 判据随之改：两者左缘都贴字段竖线（同一列），且材质在主题**下方**。
+            # ⛔ 别再断言"材质排在主题右边"：那是并行时代的口径，与"面板要窄"互斥。
+            assert left_x(dialog.cmb_material) == left_x(dialog.cmb_theme), \
+                (f"主题/界面材质没贴同一条字段竖线："
+                 f"{left_x(dialog.cmb_material)} vs {left_x(dialog.cmb_theme)}")
+            _theme_y = dialog.cmb_theme.mapTo(dialog, QPoint(0, 0)).y()
+            _mat_y = dialog.cmb_material.mapTo(dialog, QPoint(0, 0)).y()
+            assert _mat_y > _theme_y, \
+                (f"界面材质应排在主题**下方**（已拆成两行）："
+                 f"材质 y={_mat_y} / 主题 y={_theme_y}")
             # 材质效果那一行（滑杆 + 数值；旧名「材质强度」，用户 2026-11-27 改名）
             # 长度口径（用户 2026-11-27 截图：「材质效果的滑动长条可以弄得和动画
             # 帧率的一样长」）：**不再有 GLASS_ROW_W 这一档固定值**，改成与
@@ -4407,7 +4607,10 @@ def check_customization(app: QApplication) -> None:
             # ⚠️ 同日追加「界面材质和材质强度应该对调，材质强度改成材质效果」：
             #    组内顺序固定为「界面材质 → 材质效果」，标签不再是「材质强度」。
             # ⚠️ 同日再追加「这些都可以把两行弄在一行」：主题与界面材质并成一行
-            #    （行标签「主题」、界面材质降为容器内小字），故这里从六项变**五行**。
+            #    （行标签「主题」、界面材质降为容器内小字），故当时从六项变**五行**。
+            # ⚠️ 2026-11-29 第十一轮（用户截图 #5「还可以继续缩窄」）：主题与界面
+            #    材质**拆回两行**（并行时那行字段宽 310 → 表单 442 → 面板 510），
+            #    于是这里又回**六行**。⛔ 别再并回去：面板宽度会 +16px。
             from PySide6.QtWidgets import QFormLayout as _FormLayout
             _form = dialog.form
             _rows = []
@@ -4425,9 +4628,10 @@ def check_customization(app: QApplication) -> None:
                        if k == "caption" and t == "个性化"), None)
             assert _i is not None, f"找不到「个性化」分组：{_rows[:24]}"
             _want = [("field", x) for x in
-                     ("主题", "材质效果", "开屏动画", "动画文件", "动画帧率")]
+                     ("主题", "界面材质", "材质效果", "开屏动画",
+                      "动画文件", "动画帧率")]
             assert _rows[_i + 1:_i + 1 + len(_want)] == _want, \
-                ("「个性化」组六项不连续/顺序不对："
+                ("「个性化」组六行不连续/顺序不对："
                  f"{_rows[_i + 1:_i + 1 + len(_want)]}")
             assert ("caption", "动画") not in _rows, \
                 ("原「动画」组标题还在："

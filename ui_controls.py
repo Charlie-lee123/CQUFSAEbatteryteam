@@ -801,37 +801,34 @@ class Switch(QCheckBox):
             return 0
         return QFontMetrics(self.font()).horizontalAdvance(self.text())
 
-    def _text_left(self, track: QRectF) -> float:
-        """文字该从哪儿起笔（**右对齐到轨道左缘那 10px 间隙**，贴右缘态专用）。
-
-        2026-11-29 第十轮（用户截图 #4「就算要对齐，这些开关距离字符还是有点
-        远了」）：`set_track_right(True)` 解决了"同列轨道对齐"，但代价暴露了
-        —— 网格把每列控件拉成同宽（实测面板宽 532 时列宽 147），轨道贴右缘、
-        文字仍然**左对齐**，于是文字右缘到轨道左缘的距离 = 列宽 − 文字宽 − 轨道宽，
-        实测 32~81px（"显示时间戳"32、"历史"77、"DLC"81）。用户说的"远"就是这个。
-
-        ⛔ 别再靠调 GAP_PX 或列宽去压：GAP 是最紧那一枚的间隙（32px 的组成里
-           只占 10），再压会让最紧的那枚文字**贴到轨道上**；列宽也不能跟着
-           最宽文字走 —— 那会让"轨道对齐"重新散开（第六轮的病）。
-        正解是让文字区**右对齐**：同列控件同宽 → 轨道位置恒定 → 文字右缘
-           恒定 → 每颗开关的"文字右缘 → 轨道左缘"**全都等于 GAP_PX**，
-           而文字左缘随各自长度参差（左缘不齐本来就看不出，行标签才是对齐基准）。
-        """
-        if not self._text_first:
-            return 0.0
-        return max(0.0, track.left() - self.GAP_PX - self._text_w())
-
     def _text_area(self, track: QRectF) -> tuple[float, float]:
         """贴右缘态下文字的 ``(起笔 x, 可用宽)`` —— 绘制与命中**共用这一处**。
 
-        正常情况下可用宽 = 文字自然宽（右对齐到轨道左缘那 10px 处）。
-        控件窄到连这个都放不下时，起笔退回 0、可用宽 = 轨道左缘 − GAP，
-        由 ``_display_text`` 用省略号收尾（⛔ 别硬画然后被 painter 裁掉半个字）。
+        == 2026-11-29 第十一轮定案：**文字左端对齐** ==
+
+        用户截图 #7 原话「这些字还是要左端对齐的，可以调整一下顺序，方便对齐」。
+        上一轮（第十轮）为了让"文字右缘 → 轨道左缘"恒等于 ``GAP_PX``，把文字
+        **右对齐**到轨道左缘 —— 代价是同列文字左缘随字数参差（实测 25/60/85/
+        55/48），正是这一轮圈出来的病。
+
+        ⛔⛔ 两轮口径**互斥**，别再翻：
+            列宽固定（= 本列最宽文字 + GAP + 轨道宽）+ 轨道贴右缘
+            ⇒ 「左缘齐」与「右缘间隙恒定」只能满足一个。
+            用户最终口径是**左缘优先**，所以这里起笔恒为 0，间隙变成
+            ``GAP_PX + (本列最宽文字 − 本项文字)``。
+        实测 Δ（12.5pt、MiSans）：显示时间戳 75 / HEX 60 / 定时发送 60 /
+        保留行数 60 / 波特率 45 / 编码 30 / DLC 27 —— 同一列里 Δ ≤ 33px，
+        多数 ≤ 15px，比第十轮之前的 32~81px 好得多。
+        ⛔ 别再靠调 ``GAP_PX`` 或 ``COLUMN_SLACK`` 去压这个 Δ：它只由
+           "本列最宽 − 本项" 决定，与 GAP 无关（GAP 是最宽那一枚的间隙）。
+
+        控件窄到连文字都放不下时（正常布局下不会，列宽就是按最宽那颗算的），
+        可用宽收到「轨道左缘 − GAP」，由 ``_display_text`` 用省略号收尾 ——
+        ⛔ 别硬画然后被 painter 裁掉半个字。
         """
         avail = max(0.0, track.left() - self.GAP_PX)
-        natural = float(self._text_w())
-        if natural <= avail:
-            return avail - natural, natural
+        if float(self._text_w()) <= avail:
+            return 0.0, float(self._text_w())
         return 0.0, avail
 
     def _display_text(self, avail: float) -> str:
@@ -897,9 +894,10 @@ class Switch(QCheckBox):
             # 文字区矩形跟着 `_text_first` / `_track_right` 换边
             # ⛔ 必须与 paintEvent 同一套几何：贴右缘时文字区 = 左缘到轨道左缘；
             #    否则会出现"看得见（绘制按轨道右缘起算）点不到（命中区算在别处）"。
-            # ⚠️ 2026-11-29 第十轮：贴右缘态的文字**右对齐**（见 _text_left），
-            #    命中区也跟着只盖那一段真实文字，别把左侧空白也当热区 ——
-            #    否则"停在开关同一高度随便点一下也切换"的老毛病从左边回来。
+            # ⚠️ 2026-11-29 第十一轮：贴右缘态的文字**左对齐到列左缘**（见
+            #    _text_area 的定案说明）。命中区跟着只盖那一段真实文字，别把
+            #    右侧的空白也算热区 —— 否则"停在开关同一高度随便点一下也切换"
+            #    的老毛病会从空白处回来。
             if self._text_first:
                 _tl, _av = self._text_area(track)
                 text_rect = QRectF(max(0.0, _tl - 4.0), 0.0,
@@ -984,8 +982,8 @@ class Switch(QCheckBox):
             painter.setFont(self.font())
             if self._text_first:
                 # 贴右缘时文字区 = 左缘 → 轨道左缘（与 hitButton 同一套几何）
-                # ⚠️ 2026-11-29 第十轮：`_track_right` 时文字**右对齐**，
-                #    起笔位置由 _text_left 算（见那边的说明）。命中区同步。
+                # ⚠️ 2026-11-29 第十一轮：`_track_right` 时文字**左对齐**，
+                #    起笔恒为 0（见 _text_area 的定案说明）。命中区同步。
                 if self._track_right:
                     _tl, _av = self._text_area(track)
                     text_rect = QRectF(_tl, 0.0, _av, float(self.height()))

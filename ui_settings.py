@@ -73,16 +73,24 @@ SPIN_COMPACT_W = 56
 #    用 56 会把「自动」裁成「自」。取 76 实测两种内容都完整（见
 #    devtools/_probe_g7_gaps.py 改完后的量测）。
 # ⚠️ 仍比老的 SPIN_COLUMN_W(100) 窄 24px，不违背"框别太大"的历史口径。
-ROWS_COMBO_W = 76
+# 2026-11-29 第十一轮（用户截图 #5「我觉得设置界面的宽度还可以继续缩窄」）：
+# 76 → **64**。这条是「电压数据行数 / 温度采集数据行数」那一行，而那一行正是
+# 全表最宽的两行之一（另一行是「主题 / 界面材质」）—— 两只框各收 12px。
+# 64 的依据：最长内容「自动」25 + chevron 20 + 内边距 16 = 61，留 3px 余量；
+# ⛔ 别再收：56 会把「自动」裁成「自」（2026-11-29 第七轮实测过）。
+ROWS_COMBO_W = 64
 # 按钮开关排几列。三列是为了"一屏放完"：
 # 两列时最后一行会被滚动区截掉半颗开关，看着像画坏了。
 BUTTON_COLUMNS = 4
 # 「模组 i」里两个"数量"输入框的宽度。**手动输入**（用户 2026-10-22 明确），
-# 所以只要装得下 3 位数 + 内边距；左边写"电芯数："、右边再没有量词了。
-# 2026-11-29 第六轮（G2「设置边框用不了这么宽」）：64 → 56。上限仍是 999，
-# 12.5pt 下 "999" 实测 27px，56 装得下（内层编辑框实宽 ~40）。这两只框
-# **每行各有一只**，Module 1~5 五行合计省 16px，且是 field 列最宽的一行。
-MODULE_INPUT_W = 56
+# 所以只要装得下 3 位数 + 内边距。
+# 2026-11-29 第六轮（G2「设置边框用不了这么宽」）：64 → 56。
+# 2026-11-29 第十一轮：56 → 44 —— 小标签从「电芯数 / 温度数」改回完整的
+# 「电芯个数 / 温度采集个数」（用户截图 #3），量词回来了，一行要多占约 45px；
+# 这里把两只框各收 12px 顶回去，Module 行才没有变宽。
+# 仍装得下 3 位数：12.5pt 下 "999" 实测 27px，44 的内层编辑框实宽约 32。
+# ⛔ 别再往下收：40 以下 "999" 会贴住圆角描边。
+MODULE_INPUT_W = 44
 # 独立下拉框（编码 / 蓝牙…）的宽度上限：**按内容定宽**，不再拉满整列。
 # 这些框里的值都很短（"utf-8"），铺满整行只会让人觉得空。
 FIELD_W = 210
@@ -174,7 +182,10 @@ SEASON_MAX_YEAR = 2030
 #    （内层编辑框实宽 44，居中摆一个两位数绰绰有余）。
 # ⚠️ 与 SPIN_COMPACT_W(56) 同档不是巧合：两者都是"无箭头 + 最多两位"的短数字框，
 #    同档才能让选车行和下面那些计数框右缘观感一致。
-MODULE_COUNT_W = 56
+# 2026-11-29 第十一轮（用户截图 #5「还可以继续缩窄」）：56 → **46**。
+# 选车行（赛季/车号/模组数）是全表最宽的**跨列行**，它是面板宽度的最后一道闸；
+# 这条框收 10px 直接让出来。46 内层编辑框实宽约 34，"64"（14px）居中绰绰有余。
+MODULE_COUNT_W = 46
 # 车辆那一排里的「车号」框宽（可编辑下拉）。2026-11-29 第六轮（G2）新引入。
 #
 # ⛔ 为什么要**定宽**而不是交给 sizeHint：可编辑 QComboBox 的 sizeHint 按
@@ -214,20 +225,38 @@ def _equalize_buttons(buttons, extra_texts=()) -> int:
     return width
 
 
-class _ElidedPathLabel(QLabel):
-    """单行路径标签（用户 2026-11-01：地址要显示成一排）。
+class _PathLabel(QLabel):
+    """路径标签：**一行放得下就一行，放不下折成两行**，第二行再放不下才省略。
 
-    宽度不够时**中间省略**（…），完整路径永远在 tooltip 里；文字可选中复制。
-    ⛔ 不用 wordWrap —— 折行就是"两排"，用户点名不要。三处路径标签
-    （日志 / 会话数据库 / 接收历史）统一用它，观感一致。
+    三次口径（别再翻回去，每一条都是用户当面定的）：
+      · 2026-11-01 一轮「设置里面的地址要显示完全」→ 完整路径 + 自动换行；
+      · 2026-11-01 二轮「这个地址要显示成一排」→ 单行 + **中间**省略；
+      · 2026-11-29 第十一轮「这些链接要显示完全，显示不下的可以显示两行」
+        → **完整显示**，允许折到两行；只有连两行也放不下时，才在第二行尾部
+        用「…」收口（免得路径长到三四行把面板撑高）。
+    三处路径标签（日志 / 会话数据库 / 接收历史）统一用它，观感一致。
+    文字可选中复制，完整路径另存在 tooltip 里。
+
+    ⛔ 别改用 ``setWordWrap(True)``：
+      1) QLabel 会折成 3 行以上（长路径没有空格，靠的是"整词放不下就断字"），
+         面板高度跟着乱跳；
+      2) 它的 ``minimumSizeHint`` 会变成"最长不可断片段"——对路径就是**整条**，
+         反过来把面板顶宽（2026-11-01 踩过，横向滚动条是关的 → 右半边被裁）。
+    这里自己按实测宽度切行：优先切在反斜杠后面（路径语义完整），
+    高度固定 ≤ 2 行，``sizeHint`` 宽度恒为 240 不参与撑宽。
     """
+
+    # 最多显示几行（用户口径"显示不下的可以显示两行"）
+    MAX_LINES = 2
+    # sizeHint 的占位宽度：只要是个"典型值"，别把整条路径带进布局
+    HINT_W = 240
 
     def __init__(self, text: str, font=None) -> None:
         super().__init__(text)
         self._full = text
         if font is not None:
             self.setFont(font)
-        self.setWordWrap(False)
+        self.setWordWrap(False)          # 换行由 _refit 自己插 "\n"
         self.setMinimumWidth(1)
         # 宽度完全交给布局：Ignored 让 sizeHint 不参与拉伸分配
         self.setSizePolicy(QSizePolicy.Policy.Ignored,
@@ -238,26 +267,57 @@ class _ElidedPathLabel(QLabel):
 
     # -- 尺寸：别把整条路径的宽度带进布局 --------------------------------
     def sizeHint(self) -> QSize:                      # noqa: N802 (Qt 命名)
-        # 给一个"典型宽度"占位：整条路径（可达 80+ 字符）会把面板撑宽
-        return QSize(240, super().sizeHint().height())
+        # 高度取 QLabel 自己的（文本里带 "\n" 时会自动报两行高）
+        return QSize(self.HINT_W, super().sizeHint().height())
 
     def minimumSizeHint(self) -> QSize:               # noqa: N802 (Qt 命名)
-        # ⛔ 非折行 QLabel 的 minimumSizeHint = 整条文本宽；不覆写的话布局
-        #    压不窄它，超出部分被父容器**硬裁**（用户 2026-11-01 截图：
-        #    接收历史路径末尾 ".lo" 被切、且没有省略号）。给 1px 允许压缩，
-        #    压缩后由 resizeEvent 里的 elidedText 生成 "…"。
+        # ⛔ 给 1px 允许压缩：不覆写的话 minimumSizeHint = 整条文本宽，
+        #    布局压不窄它，超出部分被父容器**硬裁**（2026-11-01 用户截图：
+        #    接收历史路径末尾 ".lo" 被切、且没有省略号）。
         return QSize(1, super().minimumSizeHint().height())
 
-    # -- 文本：外部改文本（换车号 / 换目录）也要重新省略 ------------------
+    # -- 文本：外部改文本（换车号 / 换目录）也要重新折行 ------------------
     def setText(self, text: str) -> None:
         self._full = text or ""
         self.setToolTip(self._full)
         self._refit()
 
+    def _break_point(self, fm: QFontMetrics, text: str, avail: int) -> int:
+        """返回第一行该切在哪个下标：能放下的最长前缀，且尽量落在 "\\" 之后。"""
+        lo, hi = 1, len(text)
+        while lo < hi:                       # 二分：最长的"宽度 <= avail"前缀
+            mid = (lo + hi + 1) // 2
+            if fm.horizontalAdvance(text[:mid]) <= avail:
+                lo = mid
+            else:
+                hi = mid - 1
+        cut = lo
+        # 往前找一个反斜杠（目录边界），但最多回退到 55% 处 —— 退太多第一行太空。
+        floor = max(1, int(cut * 0.55))
+        slash = text.rfind("\\", floor, cut)
+        if slash > 0:
+            cut = slash + 1
+        return cut
+
     def _refit(self) -> None:
         fm = QFontMetrics(self.font())
-        QLabel.setText(self, fm.elidedText(
-            self._full, Qt.TextElideMode.ElideMiddle, max(16, self.width())))
+        avail = max(24, self.width())
+        full = self._full
+        if not full:
+            text = ""
+        elif fm.horizontalAdvance(full) <= avail:
+            text = full
+        else:
+            cut = self._break_point(fm, full, avail)
+            head = full[:cut]
+            tail = full[cut:]
+            # 第二行还放不下 → 尾部省略（此时是全路径的第 2 行，仍比中间省略好读）
+            tail = fm.elidedText(tail, Qt.TextElideMode.ElideRight, avail)
+            text = head + "\n" + tail
+        # ⛔ 必须比对后再写：setText 会触发 updateGeometry → 父布局重排 →
+        #    又回到 resizeEvent。文本没变就不碰，循环自然停下。
+        if text != QLabel.text(self):
+            QLabel.setText(self, text)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -298,10 +358,14 @@ class _ButtonGrid(QWidget):
     MIN_COLUMNS = 2
     # 列数上限（= 原来的固定排布）
     MAX_COLUMNS = BUTTON_COLUMNS
-    # 贴右缘后，列宽 = 文字自然宽 + GAP + 轨道宽 —— 此时文字右缘会**正好**
-    # 顶到轨道，看着像粘在一起。给每列补这一点余量，让文字与轨道之间留出
-    # 呼吸（实测 75/75 的「显示时间戳」是最紧的一枚）。
-    COLUMN_SLACK = 6
+    # 每列在"本列最宽那颗开关"的需求之外再补的余量。
+    #
+    # ⛔ 2026-11-29 第十一轮：6 → **0**。文字改回左对齐后，"最宽那颗"的
+    #    「文字右缘 → 轨道左缘」= GAP_PX(10) + SLACK；SLACK=6 会让最宽的那颗
+    #    也有 16px，短的一路涨到 16+Δ。归零之后最宽那颗正好 10px，
+    #    整列只多出 Δ（本列最宽 − 本项，实测 ≤ 33px）。
+    #    列与列之间的呼吸由 `grid.setHorizontalSpacing(16)` 负责，不靠这里。
+    COLUMN_SLACK = 0
 
     def __init__(self, groups: dict[str, list[tuple[str, str]]]) -> None:
         super().__init__()
@@ -375,10 +439,12 @@ class _ButtonGrid(QWidget):
         #    （面板 532 时列宽 147），而列内最宽的那颗只要 125 —— 多出的 22px
         #    全变成「文字 → 轨道」的空白，文字越短越明显
         #    （实测「显示时间戳」32px、「历史」/「编码」77px、「DLC」81px）。
-        #    现在列宽就是该列的**真实需求**（最宽那颗的 minimumSizeHint +
-        #    COLUMN_SLACK），轨道贴右缘 + 文字右对齐（见 Switch._text_area）
-        #    → 每颗开关的「文字右缘 → 轨道左缘」**恒等于 GAP_PX(10)**，
-        #    与文字长短无关。
+        #    现在列宽就是该列的**真实需求**（最宽那颗的 minimumSizeHint）。
+        # ⚠️ 2026-11-29 第十一轮（用户截图 #7「这些字还是要左端对齐的」）：
+        #    文字从"右对齐到轨道左缘"改回**左对齐到列左缘** —— 同列左缘成一条
+        #    线；轨道仍贴右缘（列宽固定 ⇒ 轨道位置固定 ⇒ 列内对齐）。
+        #    代价是「文字右缘 → 轨道左缘」= GAP + Δ（Δ = 本列最宽 − 本项），
+        #    这是"左缘齐 + 轨道齐"的必然结果，见 Switch._text_area 的定案说明。
         # ⚠️ 网格本身仍铺满整行（form.addRow 跨列），所以余量必须有去处：
         #    末尾那个 `columns` 列 stretch=1 把它吃掉，真实列一律 0。
         self._apply_column_stretch(columns)
@@ -1711,16 +1777,20 @@ class SettingsDialog(QDialog):
             self.cmb_theme.addItem(label, value)
         index = self.cmb_theme.findData(theme_mode)
         self.cmb_theme.setCurrentIndex(index if index >= 0 else 0)
-        # 2026-11-27 二轮用户「这些都可以把两行弄在一行」：「主题 + 界面材质」并成
-        # **一行** —— 行标签「主题」+ 主题框，紧跟小字「界面材质」+ 材质框。
-        # 两框都保持 setFixedWidth(APPEARANCE_COMBO_W)（120，2026-11-28 收窄）。
-        # 行只 addRow 一次（见下方材质那段）。
-        _theme_row_holder = QWidget()
-        _theme_row = QHBoxLayout(_theme_row_holder)
-        _theme_row.setContentsMargins(0, 0, 0, 0)
-        _theme_row.setSpacing(10)
-        _theme_row.addWidget(self.cmb_theme)
-        form.addRow(self._label("主题"), _theme_row_holder)
+        # 2026-11-27 二轮用户「这些都可以把两行弄在一行」：「主题 + 界面材质」曾并成
+        # **一行**（行标签「主题」+ 主题框，紧跟小字「界面材质」+ 材质框）。
+        #
+        # ⛔⛔ 2026-11-29 第十一轮**拆回两行**（用户截图 #5「我觉得设置界面的宽度
+        #    还可以继续缩窄」）：并排时这一行的字段宽 = 110 + 10 + 70 + 10 + 110
+        #    = **310**，再加标签列 122 + 间距 10 = 442 —— 它和「电压/温度数据行数」
+        #    一起把整张表单顶到 442，是面板 510 的**唯一**成因（其余行收完之后
+        #    最宽的也只剩 426）。
+        #    两只下拉各自需要 110（最长条目「液态玻璃」68 + chrome 42），
+        #    谁都不能再窄，所以唯一的减法就是**不让它们并排**：拆开后两行各
+        #    242，面板当场让出 16~24px。
+        # ⚠️ 代价是「个性化」组多一行高度（面板本来就能上下滚）。
+        # ⛔ 别再为了"少一行"并回去 —— 并排 = 面板宽度下限 +16px，用户明确要窄。
+        form.addRow(self._label("主题"), self.cmb_theme)
 
         # 面板刚建好时每个控件的**显示值**（custom_values 的基准，见 _snapshot_custom_baseline）
         self._custom_baseline: dict[str, object] = {}
@@ -1748,18 +1818,17 @@ class SettingsDialog(QDialog):
             self.cmb_material.currentIndexChanged.connect(
                 lambda _idx, s=material_spec, c=self.cmb_material:
                 self._on_choice_changed(s, c))
-            material_label = self._merge_caption(material_spec["label"])
-            # 与前面「主题」同一个容器、同一行（不另占一行）。
-            material_label.setSizePolicy(QSizePolicy.Policy.Fixed,
-                                         QSizePolicy.Policy.Preferred)
-            # 2026-11-28：中间 + 末尾各一个 stretch，余量对半分 ——
-            # 左半 = 主题 + 主题框，右半 = 「界面材质」+ 材质框；占满一排。
-            _theme_row.addStretch(1)
-            _theme_row.addWidget(material_label)
-            _theme_row.addWidget(self.cmb_material)
-            _theme_row.addStretch(1)
+            # 2026-11-29 第十一轮：不再并进「主题」那一行，**独立成行**（见上方
+            # 主题行的说明：并排会让面板宽度下限 +16px）。
+            # 行标签仍是完整设置名「界面材质」，字体走 `_label`（12.5pt 常规），
+            # 与「主题」那一行完全同款 —— 视觉上就是两行并列的设置项。
+            # ⚠️ `_custom_rows["material"]` 的书签标签就用这枚**真行标签**
+            #    （以前是挂在合并行里的 `_merge_caption` 小字）。别再另建一枚
+            #    游离 QLabel 当书签 —— 那会留下一个永远不上屏的孤儿控件。
+            material_row_label = self._label(material_spec["label"])
+            form.addRow(material_row_label, self.cmb_material)
             self._custom_widgets["material"] = self.cmb_material
-            self._custom_rows["material"] = (material_label, self.cmb_material)
+            self._custom_rows["material"] = (material_row_label, self.cmb_material)
 
         # 材质效果（旧名「材质强度」）：0~100 无级，**两种材质共用**这一根滑杆。
         # 0 = 清玻璃（几乎只剩一层很淡的底色），100 = 材质拉满（各自特征最明确）。
@@ -1938,7 +2007,14 @@ class SettingsDialog(QDialog):
         # G3：全部行都建完了，现在统一把行标签钉成"最宽那枚"的宽度 ——
         # 必须在 setMinimumWidth **之前**做：标签变宽会影响 body 的最小宽。
         self._equalize_label_widths()
-        chrome = 58
+        # 面板宽 = body 最小宽 + 外层 chrome。
+        # ⚠️ 2026-11-29 第十一轮：58 → **48**。58 是旧边距（左右 24+24）时代的
+        #    经验值；第十轮把根布局边距收成 (24, 24, 10, 24) 之后实测
+        #    「面板宽 − body 宽 = 48」（510 − 462），58 一直多留 10px。
+        #    多留的后果不是"安全"，而是面板永远比内容需要的宽 10px ——
+        #    用户第十一轮截图 #5 说的"还能继续缩窄"里就有这 10px。
+        # ⚠️ 改动边距就要回来重算这个数（左右边距 + 竖向滚动条 12 + 边框 2）。
+        chrome = 48
         self.setMinimumWidth(max(PANEL_MIN_W,
                                  body.minimumSizeHint().width() + chrome))
 
@@ -2067,6 +2143,13 @@ class SettingsDialog(QDialog):
         ("数据显示", (
             "pad_zero",              # 显示补零
             "rx_font_size",          # 接收区字体大小（带预览行）
+            # 2026-11-29 第十一轮（用户截图 #9「这个放到显示时间戳的上方」）：
+            # 「高亮异常数据」原来排在整组**末尾**（暂停定位行数之后）。用户要它
+            # 紧挨在「时间戳显示」那一排**上面** —— 读起来是"先决定异常要不要
+            # 上色，再决定时间戳长什么样"，两者都作用在接收区那一屏上。
+            # ⚠️ 只改**显示顺序**：注册表 / 存储键 / custom_values() 一概不动，
+            #    `form` 里的行位置由这一份元组决定（见 _build_custom_section）。
+            "highlight_errors",      # 高亮异常数据（挪到时间戳显示上方）
             "stamp_show_year", "stamp_show_month", "stamp_show_day",
             # 2026-11-29 用户「这个还是单独一行吧」：clock_show_date 退回**独立
             # 成行**，不再并进「时间戳显示」那一排（2026-11-27 曾并入）。
@@ -2074,7 +2157,6 @@ class SettingsDialog(QDialog):
             #    挨着排读起来顺；但它现在不是任何合并组的成员，位置自由。
             "clock_show_date",        # 时钟显示年月日（独立一行）
             "pause_snap_lines", "pause_snap_lines_max",   # 暂停定位行数
-            "highlight_errors",       # 高亮异常数据
         )),
         ("数据判读", (
             "volt_limit_low", "volt_limit_high",   # 电压上下限
@@ -2143,7 +2225,7 @@ class SettingsDialog(QDialog):
     # 字体必须与行标签 _label 一致（12.5pt 常规），不能用 _inline_caption 的
     # 10.5pt+groupCaption 粗体。用户 2026-11-27 五张截图点名。
     _MERGE_PLAIN_NAMES: frozenset[str] = frozenset({
-        "行数（最大化）", "总电压来源", "最大化时保留任务栏",
+        "最大化后暂停行数", "总电压来源", "最大化时保留任务栏",
     })
     # 2026-11-28「就一排分为两个部分，两个部分中间间距合适，占满一排」：
     # 这些合并行**曾经**在成员中点再插一个 stretch，与末尾那个对半分余量。
@@ -2176,7 +2258,11 @@ class SettingsDialog(QDialog):
         #    区分用小字 —— 独立行的行标签就是注册表里的「时钟显示年月日」。
         "volt_limit_high": "~",
         "temp_limit_high": "~",
-        "pause_snap_lines_max": "行数（最大化）",
+        # 2026-11-29 第十一轮（用户截图 #6「这个显示完全啊」）：注册表 label
+        # 已从「行数（最大化）」改回「最大化后暂停行数」，这里跟着改 —— 两处
+        # 必须**逐字一致**，否则 `_MERGE_PLAIN_NAMES` 认不出来，会退回
+        # `_inline_caption`（10.5pt 粗体），同一行两半粗细分家。
+        "pause_snap_lines_max": "最大化后暂停行数",
         # 2026-11-28 补全为完整设置名（注册表 label 本来就是「最大化时保留
         # 任务栏」，原先削成「时保留任务栏」看着像被裁剪）。
         "maximize_keep_taskbar": "最大化时保留任务栏",
@@ -2411,7 +2497,12 @@ class SettingsDialog(QDialog):
         # 行标签只会把整排往右推（它还占着表单的标签列宽）。
         # 模组数（用户 2026-11-01：放回「车号」这一行，与赛季/车号/＋同排均匀分布）
         pick_row = QHBoxLayout()
-        pick_row.setSpacing(8)
+        # 2026-11-29 第十一轮（用户截图 #5「还可以继续缩窄」）：8 → **6**。
+        # 这一行是全表最宽的**跨列行**（没有行标签，横跨两列），它和
+        # 「Module N」「电压/温度数据行数」并列决定面板宽度下限。
+        # 行里有 9 处间距，每处收 2px → 一行省 18px，肉眼几乎看不出差别
+        # （两端都有 stretch，中间的间距本来就是富余量分出来的）。
+        pick_row.setSpacing(6)
         pick_row.addStretch(1)
         pick_row.addWidget(self._inline_caption("赛季："))
         pick_row.addWidget(self.spin_vehicle_season)
@@ -2725,10 +2816,10 @@ class SettingsDialog(QDialog):
         —— 所以不用下拉预置值、也不用只能按箭头的数字框，就是一个能直接敲的输入框
         （0~999，非法输入自动回滚）。
 
-        文案两轮收短：先是用户 2026-10-22 定的「电芯数量：〔可填〕」，后来把框后
-        的量词"个"删掉；2026-10-31 为了把面板压窄（用户："减少设置界面的宽度"）
-        再把前缀收成「电芯」/「温度」（−96px，模组行从 362 变 240）。完整含义在
-        这一排的 tooltip 里（"第 N 个模组的电芯数量 → 电压段这一排放几个点"）。
+        文案沿革：2026-10-22 定的是「电芯数量：〔可填〕」，2026-10-31 为了压面板宽
+        把前缀收短，2026-11-29 第六轮又缩成「电芯数 / 温度数」——**都缩过头了**，
+        用户第十一轮截图 (#3) 点名「这应该是电芯个数和温度采集个数」，现在就是
+        完整量词。省宽改由 `MODULE_INPUT_W` 承担（56→44），别再把文案砍短。
         """
         box = QLineEdit()
         # 挂 objectName 走 ui_theme 里的 QSS（QLineEdit#countEdit）：和下拉框/
@@ -2799,18 +2890,17 @@ class SettingsDialog(QDialog):
             # 先 pop 再按"剩下的行数"算最后一行的行号：删一行后后面的行号整体上移
             self.form.removeRow(self._module_row_base + len(self._module_rows))
         for index in range(min(len(cells), len(temps))):
-            # 2026-11-29 第六轮（G2）：小标签 10.5pt 下实测
-            #   「电芯个数」56 →「电芯数」42（省 14）
-            #   「温度采集个数」84 →「温度数」42（省 42）
-            # 合计每行省 56px，Module 1~5 是 field 列最宽的一行，
-            # 这一刀直接把 body 最小宽往下拉。完整含义在 tooltip 里。
+            # 2026-11-29 第十一轮（用户截图 #3「这应该是电芯个数和温度采集个数」）：
+            # 小标签从缩过的「电芯数 / 温度数」改回**完整量词**。第六轮为了压面板
+            # 宽把量词砍掉（省 56px），可「电芯数」读着像"电芯的数量"的残句，
+            # 用户看着以为被裁了。现在量词回来，宽度由 MODULE_INPUT_W 56→44 顶掉。
             field_cells = self._make_count_field(
-                int(cells[index]), "电芯数",
+                int(cells[index]), "电芯个数",
                 f"第 {index + 1} 个模组的电芯数量 → 电压段这一排放几个点"
                 "（0 = 这排不排）；直接输入数字，回车或点别处生效",
                 lambda number, i=index: self._on_module_value(i, False, number))
             field_temps = self._make_count_field(
-                int(temps[index]), "温度数",
+                int(temps[index]), "温度采集个数",
                 f"第 {index + 1} 个模组的温度采集数量 → 温度段这一排放几个点"
                 "（0 = 这排不排）；直接输入数字，回车或点别处生效",
                 lambda number, i=index: self._on_module_value(i, True, number))
@@ -2818,10 +2908,13 @@ class SettingsDialog(QDialog):
             row = QHBoxLayout()
             row.setSpacing(14)
             row.addWidget(field_cells)
-            # 「电芯数量」和「温度采集数量」是两组，中间多让一些空（用户
+            # 「电芯个数」和「温度采集个数」是两组，中间多让一些空（用户
             # 2026-10-23："之间的空可以稍微大一些"）—— 14px 的行距里两组
             # 标签几乎贴在一起，看不出是两回事。
-            row.addSpacing(36)
+            # 2026-11-29 第十一轮：36 → 28。两组的名字从缩写的「电芯数/温度数」
+            # 改回完整量词之后本行长了约 45px，这里让出 8px 顶一部分；
+            # 28 仍明显大于行内 14 的默认间距，"两组"的读法没丢。
+            row.addSpacing(28)
             row.addWidget(field_temps)
             row.addStretch(1)
             label = self._label(f"Module {index + 1}")
@@ -3544,6 +3637,9 @@ class SettingsDialog(QDialog):
         _merge_owner = {k: first for first, (_text, _members)
                         in self._MERGE_GROUPS.items() for k in _members}
         _merge_layouts: dict[str, QHBoxLayout] = {}
+        # 合并行里各成员的**单位小字**（owner -> [QLabel, ...]）：一行建完之后
+        # 要把它们统一成同一宽度，左右两只框才会真正对齐（见 #1 处说明）。
+        _merge_units: dict[str, list[QLabel]] = {}
         # 成员计数（只服务中间 stretch 的插入点）：按处理顺序数，不依赖
         # 注册表键顺序；到 len(members)//2 那一枚后面插一次。
         _merge_seen: dict[str, int] = {}
@@ -3807,6 +3903,10 @@ class SettingsDialog(QDialog):
                 #    「2500 mV ~ 4500 mV」读作 [框][4][mV][10][~][10][框][4][mV]，
                 #    "~" 贴着两边单位而不是两边数字框，这正是用户要的读法。
                 _h.addWidget(field)
+                # 有单位的成员登记它的单位小字，供整行统一宽度（见下方 equalize）
+                _unit_lbl = getattr(field, "_unit_label", None)
+                if _unit_lbl is not None:
+                    _merge_units.setdefault(_owner, []).append(_unit_lbl)
                 # 每个成员都登记：值可以换成组内的那枚小标签，但不能缺 key。
                 # ⛔ 第二个成员**必须记真控件**（不是单位容器）：自测断言
                 #    `_custom_rows[key][1] is _custom_widgets[key]`，
@@ -3842,6 +3942,32 @@ class SettingsDialog(QDialog):
         #      → ~ 距左框 77px、距右框 10px，两边严重不对称（用户截图里 117 vs 12）。
         #   改后（成员紧挨，余量全归末尾）：[框][10][~][10][框]…[行尾余量]。
         _TIGHT_GROUPS = ("volt_limit_low", "temp_limit_low")
+        # ------------------------------------------------------------
+        # 2026-11-29 第十一轮（用户截图 #1「还是让温度范围和电压范围的框对齐吧」）：
+        # 同一合并行的单位小字**统一成同一宽度**。
+        #
+        # 病根：范围行读作 [框][4][单位][10][~][10][框][4][单位]。两只框本身
+        # 都是 `_spin_w_noarrow`(78)、位置也对，但单位一个 " mV"(26px)、
+        # 一个 " ℃"(19px) —— 差 7px 顺着布局传下去，**第二只框整只左移 7px**
+        # （实测 电压 271..349 / 温度 264..342，正是用户截出来那 7px 错位）。
+        #
+        # 解法：把合并行里的单位小字钉成**全表最宽那枚**（左对齐，多出来的空白
+        # 落在单位右侧），框、`~`、右单位的位置就与其它行逐像素一致。
+        #
+        # ⛔⛔ 必须是**跨行**统一，不是"行内统一"（2026-11-29 第十一轮实测验过两次）：
+        #    行内统一只能让同一行那两枚相等 —— 实测 电压 [26,26] / 温度 [19,19]，
+        #    两行各自自洽，右框仍然差 7px（271 vs 264）。因为错位是从**第一枚**
+        #    单位（mV 26 vs ℃ 19）传下去的：右框 x = 左框右缘(210) + 4 + 单位宽
+        #    + 10 + "~" + 10。所以统一的口径是"这两行共用一列单位"，必须跨行。
+        #
+        # ⚠️ 只有**合并行**的单位参与（`_merge_units` 只收 addWidget 进 _h 的那些）。
+        #    " pt"/" Hz"/" S"/" 天" 是普通行里的单位，不进这张表 —— 它们后面
+        #    没有第二只框，跟着变宽纯属白占地方。
+        _all_units = [_lbl for _lbls in _merge_units.values() for _lbl in _lbls]
+        if len(_all_units) >= 2:
+            _uw = max(_lbl.sizeHint().width() for _lbl in _all_units)
+            for _lbl in _all_units:
+                _lbl.setFixedWidth(_uw)
         for _owner, _h in _merge_layouts.items():
             _n = len(self._MERGE_GROUPS[_owner][1])
             # 中点 stretch 只给「**两件独立设置**并排」的组；单成员组（主题那类）
@@ -4110,7 +4236,7 @@ class SettingsDialog(QDialog):
         # 完整路径 + 自动换行（面板窄就折成两行，tooltip 仍然是全路径）。
         # 用户 2026-11-01 第二轮：「这个地址要显示成一排」—— 完整路径在窄面板
         # 必然折成两行，改**单行中间省略**；完整路径在 tooltip，悬停可见。
-        self.lbl_log_path = _ElidedPathLabel(log_path, ui_font(10.5))
+        self.lbl_log_path = _PathLabel(log_path, ui_font(10.5))
         self.lbl_log_path.setObjectName("groupCaption")
         # ⚠️ 必须 setMinimumWidth(**1**)，不能是 0：Qt 布局算最小宽度时把 0 当成
         # "没设过"，会退回 minimumSizeHint —— 那正是整条绝对路径的宽度，会把面板
@@ -4143,27 +4269,51 @@ class SettingsDialog(QDialog):
             "带单位，适合脚本二次处理")
         self.btn_export_json.clicked.connect(lambda: self._export_data("json"))
 
-        # 用户 2026-11-01：「四颗边框一样大」+「地址显示完全」+「排版美观」：
-        # 路径**独占一行**（完整、自动换行），四颗按钮统一等宽、**同一行、靠右**。
-        # （之前为了压窄面板折成 2×2 田字，现在用户要求并成一行。）
+        # 四颗**统一等宽**（用户 2026-11-01「四颗边框一样大」）：田字两排的左缘
+        # 对齐全靠这一句 —— 四颗同宽 ⇒ 第 2 列起笔恒等于 129+8。
+        # `extra_texts` 是按下后临时换上的反馈文字，必须提前算进宽度，
+        # 否则「✓ 0000 行」会把按钮顶宽、两排当场错位。
         _equalize_buttons(
             (self.btn_export_log, self.btn_open_log_dir,
              self.btn_export_csv, self.btn_export_json),
             extra_texts=("✓ 已导出", "✓ 0000 行", "✓ 000 轮"))
-        log_row = QHBoxLayout()
-        log_row.setContentsMargins(0, 0, 0, 0)
-        log_row.setSpacing(8)
-        log_row.addStretch(1)                    # 整块**靠右**，与其它小节同一条右缘
-        log_row.addWidget(self.btn_export_log)
-        log_row.addWidget(self.btn_open_log_dir)
-        log_row.addWidget(self.btn_export_csv)
-        log_row.addWidget(self.btn_export_json)
+        # ------------------------------------------------------------
+        # 2026-11-29 第十一轮（用户截图 #5「我觉得设置界面的宽还可以继续缩窄」）：
+        # **并排四颗 → 2×2 田字**。这是面板宽度的最后一道闸。
+        #
+        # 实测（_check/_probe_r11_logrow.py）：四颗每颗 129 宽 ——
+        #   最长文字「打开文件夹」85（且必须装得下运行时的「✓ 0000 行」79）
+        #   + `_INK_PAD`(44) = 129
+        #   → 4×129 + 3×8 = **540**，比第二名（Module 行 418）宽 122px，
+        #     表单最小宽被它一家顶到 540 → 面板 600（+chrome 48 +滚动条 12）。
+        # 只有两条减法：
+        #   · 压 `_INK_PAD` / 缩文字 —— 四颗仍并排，最多让出 60px，够不到 418；
+        #   · **不并排** —— 两排各两颗，行宽 2×129 + 8 = **266**，一步到位。
+        # 取后者。历史语境：2026-10-31 本来就是田字（当时同样为了压宽），
+        # 2026-11-01 用户点名「并成一行」才并的，那会儿面板还不是瓶颈。
+        # ⚠️ 代价：这一节多约 40px 高（面板本来就能上下滚）。
+        # ⛔ 别再并回一行：并排 = 面板下限 +122px，用户当前明确要窄。
+        # 两排**左缘对齐**靠的是"四颗等宽"（`_equalize_buttons` 统一过），
+        # 所以两行各自 addWidget 就能对齐，不需要 QGridLayout。
+        log_row1 = QHBoxLayout()
+        log_row1.setContentsMargins(0, 0, 0, 0)
+        log_row1.setSpacing(8)
+        log_row1.addWidget(self.btn_export_log)      # 导出日志
+        log_row1.addWidget(self.btn_open_log_dir)    # 打开文件夹
+        log_row1.addStretch(1)                       # 多余宽度留在行尾（别顶开）
+        log_row2 = QHBoxLayout()
+        log_row2.setContentsMargins(0, 0, 0, 0)
+        log_row2.setSpacing(8)
+        log_row2.addWidget(self.btn_export_csv)      # 数据 CSV
+        log_row2.addWidget(self.btn_export_json)     # 数据 JSON
+        log_row2.addStretch(1)
         holder = QWidget()
         column = QVBoxLayout(holder)
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(6)
         column.addWidget(self.lbl_log_path)      # 完整路径独占一行
-        column.addLayout(log_row)                # 四颗等宽、同一行、靠右
+        column.addLayout(log_row1)               # 第一排：这一份日志文件
+        column.addLayout(log_row2)               # 第二排：这份接收数据
         form.addRow(self._row(column))
 
         # ---- 接收历史 ----
@@ -4177,7 +4327,7 @@ class SettingsDialog(QDialog):
             return          # 定位不到、又不能手动选：整段不显示（别给点不动的按钮）
         self._section_header(form, "接收历史")
 
-        self.lbl_history_path = _ElidedPathLabel(
+        self.lbl_history_path = _PathLabel(
             history_path if history_path else "（还没有历史文件）", ui_font(10.5))
         self.lbl_history_path.setObjectName("groupCaption")
         self.lbl_history_path.setMinimumWidth(1)    # 同日志行的坑（见上）
@@ -4488,13 +4638,24 @@ class SettingsDialog(QDialog):
             "复制的内容自包含：装依赖的命令、MCP 服务全部源码、客户端注册片段、"
             "三条自检。粘给任意 Agent（WorkBuddy / Claude / Cursor…），"
             "它就能自动装好并把串口接到自己手上")
+        # 2026-11-29 第十一轮（用户截图 #8「这个在一排里面均匀排布」）：
+        # 原来三颗挤在左边、末尾一枚 stretch 把空白全推右边（截图里右侧一大块
+        # 空地）。改成**每两颗之间都放一枚等权 stretch**，再加末尾一枚 ——
+        # 于是「提示语 / 复制接入 / 手动填写」之间与**行尾**是四处等宽的空白，
+        # 这一行读起来是三段均分。
+        # ⛔ 不能只在首尾各放一枚：那样两颗按钮在中间**贴在一起**（只隔一个
+        #    layout spacing），三件东西变成"1 件 + 1 组"，正是用户说的不匀。
+        # ⛔ 也别改成"两端顶死"（首尾都不加）：最后一件会顶着右缘，
+        #    与本节其它行的右缘留白不一致。
         row.addWidget(hint)
+        row.addStretch(1)
         self.btn_mcp_copy = InkButton("复制接入", variant="ghost")
         self.btn_mcp_copy.setToolTip(
             "复制一整段（含 MCP 服务源码与注册片段）—— 直接粘给任意 Agent，"
             "它会自动装依赖、写服务、注册 MCP 并自检")
         self.btn_mcp_copy.clicked.connect(self._copy_mcp_payload)
         row.addWidget(self.btn_mcp_copy)
+        row.addStretch(1)          # ← 本轮补的这枚：把两颗按钮也拉开
         # 手动填写（2026-10-31 用户要求）：客户端那个「连接至自定义 MCP」是
         # 逐项填的（名称/类型/命令/参数/环境变量），光给"一整段给 Agent"不够用。
         self.btn_mcp_manual = InkButton("手动填写", variant="ghost")
@@ -4503,7 +4664,7 @@ class SettingsDialog(QDialog):
             "照着填进客户端的自定义 MCP 对话框")
         self.btn_mcp_manual.clicked.connect(self._open_mcp_manual)
         row.addWidget(self.btn_mcp_manual)
-        row.addStretch(1)          # 按钮紧挨文字，空白推到行尾（同日志行）
+        row.addStretch(1)
         form.addRow(self._row(row))
 
     def _open_mcp_manual(self) -> None:
@@ -4568,7 +4729,7 @@ class SettingsDialog(QDialog):
         # （面板窄就折行，tooltip 仍是全路径），与「日志 / 接收历史」同款。
         # 用户 2026-11-01 第二轮：「这个地址要显示成一排」—— 三处路径统一
         # 单行中间省略（完整路径在 tooltip），与日志 / 接收历史同款。
-        self.lbl_db_path = _ElidedPathLabel(db_path, ui_font(10.5))
+        self.lbl_db_path = _PathLabel(db_path, ui_font(10.5))
         self.lbl_db_path.setObjectName("groupCaption")
         # ⚠️ 最小宽度必须 setMinimumWidth(**1**)，不能是 0（同日志行的坑：
         #    Qt 把 0 当"没设过"、退回整条路径的 minimumSizeHint，面板被撑爆）
@@ -5216,6 +5377,11 @@ class SettingsDialog(QDialog):
         # 竖直居中：单位比框矮，宿主的默认顶端对齐会让它浮在框的上半部分。
         row.addWidget(caption, 0, Qt.AlignmentFlag.AlignVCenter)
         row.addStretch(1)
+        # 把单位标签挂到容器上：合并行要**按行统一单位宽度**才能让左右两只框
+        # 对齐（用户 2026-11-29 第十一轮截图 #1「还是让温度范围和电压范围的框
+        # 对齐吧」："mV" 26px / "℃" 19px 差 7px，右框整只左移 7px）。
+        # ⛔ 别在调用处 findChild(QLabel) 现找：容器里将来可能还有别的标签。
+        box._unit_label = caption
         return box
 
     def _inline_caption(self, text: str) -> QLabel:
