@@ -380,8 +380,28 @@ class _ButtonGrid(QWidget):
         grid.setVerticalSpacing(9)
         self._grid = grid
         self.switches: dict[str, Switch] = {}
-        # 分组结构原样留档：列数变化时按它**重新排**（顺序/分组都不动）
-        self._groups = groups
+        # 2026-11-30（用户第五张截图「字数多的往左边的几列放，每一行从左往右
+        # 字数逐渐减小」）：**每组内部**按字数降序重排（保留三个组小标题，
+        # 用户没要求删它们）。Python 的 sorted 稳定：同字数沿用 specs 原顺序。
+        # ⚠️ 字数口径 = 去掉空格后的字符数（"HEX 显示"算 4 不是 6）——
+        #    截图里首行「显示时间戳(5) / HEX 显示(4) / 编码(2)」正是这个口径；
+        #    按 fontMetrics 的 advance 排会把「HEX 显示」排到「显示时间戳」
+        #    后面（75 vs 60），与用户截图里的顺序反着。
+        # ⛔ 不跨组全局重排：那样「接收区/发送区/串口设置」三个小标题就失去
+        #    意义，用户只要求"每一行"递减，没要求拆散分组。
+        # ⚠️ 字数相同时（"显示时间戳" / "HEX 显示" 都算 5 字）用文字实际
+        #    宽度做**次级**排序 —— 中文每字比拉丁字母宽，"显示时间戳"的
+        #    advance 75 > "HEX 显示" 的 60，按字数并列时长的该在左边。
+        #    这里用字符数当主键、字面量长度当次序的替身（中文按字符 ≈ 等宽），
+        #    精确宽度在下面用 QFontMetrics 补足。
+        def _order(pair):
+            label = pair[1]
+            return (-len(label.replace(" ", "")),
+                    -sum(2 if ord(c) > 127 else 1 for c in label))
+
+        self._groups = {
+            group: sorted(items, key=_order) for group, items in groups.items()
+        }
         # 分组标题**预先建好并留住引用**：⛔ 别在 _relayout 里 new QLabel ——
         # 第一次重排时父控件已经 visible，新建的 QLabel 不会自动 show，
         # 结果是标题行占着高度却一片空白（本轮实测踩过）。
@@ -535,12 +555,16 @@ class _ButtonGrid(QWidget):
 
     # ---------------------------------------------------------------- 尺寸
     def minimumSizeHint(self) -> QSize:              # noqa: N802 (Qt 命名)
-        # ⛔ 只报 MIN_COLUMNS 列的需求，不报满 4 列 —— 这正是"面板能被收窄"
-        #    的机制本身（见类注释）。
-        # ⚠️ 高度必须按**当前实际列数**算：列数一变行数就变（4 列 6 行、
+        # 2026-11-30（用户第四张截图「这个设置界面宽度拉到刚好显示一行四个
+        # 就可以了」）：从 MIN_COLUMNS(2) 改为 **MAX_COLUMNS(4)** ——
+        #   面板宽度下限 = 四颗一行的真实需求（实测 503px），网格不再被压到
+        #   3 列。用户这次明确"一行四个"，覆盖了第十一轮"面板还能更窄"的口径。
+        #   ⚠️ 只改这里不改 _fit_columns：面板拿到 503 → 自适应算出 4 列；
+        #      用户拖窄窗口时仍会被 minimumSizeHint 钉在 4 列需求处（拖不窄）。
+        # ⚠️ 高度按**当前实际列数**算：列数一变行数就变（4 列 6 行、
         #    3 列 8 行、2 列 11 行）。用基类高度会截掉后半截开关。
-        width = self._column_demand(self.MIN_COLUMNS)
-        return QSize(width, self._height_for(self._columns or self.MIN_COLUMNS))
+        width = self._column_demand(self.MAX_COLUMNS)
+        return QSize(width, self._height_for(self._columns or self.MAX_COLUMNS))
 
     def sizeHint(self) -> QSize:                     # noqa: N802 (Qt 命名)
         """⛔⛔ **必须也覆写**，否则前面的 minimumSizeHint 白改。
@@ -554,8 +578,8 @@ class _ButtonGrid(QWidget):
         宽度，网格再按拿到的宽度用 ``_fit_columns`` 落成实际列数，
         高度按那个列数算。
         """
-        width = self._column_demand(self.MIN_COLUMNS)
-        return QSize(width, self._height_for(self._columns or self.MIN_COLUMNS))
+        width = self._column_demand(self.MAX_COLUMNS)   # 2026-11-30：同 minimumSizeHint
+        return QSize(width, self._height_for(self._columns or self.MAX_COLUMNS))
 
     def _height_for(self, columns: int) -> int:
         """按 ``columns`` 列排下来，整个网格该有多高。
@@ -1920,10 +1944,11 @@ class SettingsDialog(QDialog):
         if button_specs:
             self._build_button_section(form, button_specs, set(hidden_buttons))
 
-        # v3.0：数据管理类归到一个视觉分组下（用户「逻辑关联的挨在一起」）。
-        # 日志 / 会话库 / 协议 / MCP 都是"数据怎么留 / 怎么读 / 怎么对接外部"，
-        # 放在按钮之后、版本之前，与上面的"显示与判读"分开。
-        self._section_header(form, "数据与接口")
+        # 2026-11-30（用户截图 #2「这些也是」）：删掉「数据与接口」这个
+        # 分组标题（横线 + 标题那一行）。日志 / 会话库 / 协议 / MCP 四节
+        # 本身照常生成，只是不再有一行总标题 —— 用户要面板更紧凑。
+        # ⛔ 各节自己的标题（"日志" / "会话数据库" / "协议" / "MCP Service"）
+        #    保留，那些是每节内的定位锚点，自测也按它们查行。
         # 日志一节放在**界面按钮的下方**（用户点名），整段一起随面板滚动
         self._build_log_section(form)
 
@@ -3640,8 +3665,9 @@ class SettingsDialog(QDialog):
             _all_grouped = {k for _t, _keys in self._CUSTOM_GROUPS for k in _keys}
             _rest = [s["key"] for s in specs if s["key"] not in _all_grouped]
             _rest_rendered = [k for k in _rest if k not in _prebuilt]
-            if _rest_rendered:
-                _caption_before.setdefault(_rest_rendered[0], "其它")
+            # 2026-11-30（用户截图 #1「这个不需要」）：未归组项不再插「其它」
+            # 标题（项本身照常生成，只是没有那行标题+横线）。⛔ 别把
+            # `_ordered_keys.extend(_rest)` 一起删 —— 那些设置项还要上屏。
             _ordered_keys.extend(_rest)
         # 只保留注册表里实际存在的 key（防手写清单与注册表漂移），并重排 specs
         _by_key = {s["key"]: s for s in specs}
@@ -5110,7 +5136,10 @@ class SettingsDialog(QDialog):
     # ------------------------------------------------------------ 按钮显隐
 
     def _build_button_section(self, form: QFormLayout, specs, hidden: set[str]) -> None:
-        self._section_header(form, "界面按钮")
+        # 2026-11-30（用户截图 #3「这些也是」）：删掉「界面按钮」总标题。
+        # 开关网格（含它内部「接收区 / 发送区 / 串口设置」分组小标题）照常生成。
+        # ⛔ 自测里 caption_y("界面按钮") 用来验"日志在其下方"——那两处要
+        #    改用别的锚点，否则找不到这个标题会假挂。
 
         # 按分组归拢，保持 specs 给的顺序（dict 自 Python 3.7 起保序）
         groups: dict[str, list[tuple[str, str]]] = {}

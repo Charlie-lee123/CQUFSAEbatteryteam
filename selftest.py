@@ -3994,8 +3994,18 @@ def check_customization(app: QApplication) -> None:
                           if lab.text() == text]
                 assert labels, f"找不到「{text}」小标题"
                 return labels[0].mapTo(dialog, labels[0].rect().center()).y()
-            assert caption_y("日志") > caption_y("界面按钮"), \
-                "日志一节应在界面按钮的下方"
+            # 2026-11-30：用户点名删掉「界面按钮」总标题，所以不能拿它当
+            # 锚点。改用**开关网格容器本身**（它的父级就是 form.addRow 那一行）
+            # —— 内容还在、只是没了那行标题。
+            _grid_anchor = next(iter(dialog._button_switches.values()))
+            while _grid_anchor is not None \
+                    and type(_grid_anchor).__name__ != "_ButtonGrid":
+                _grid_anchor = _grid_anchor.parentWidget()
+            assert _grid_anchor is not None, "找不到开关网格容器"
+            _grid_y = _grid_anchor.mapTo(
+                dialog, _grid_anchor.rect().center()).y()
+            assert caption_y("日志") > _grid_y, \
+                "日志一节应在开关网格的下方"
 
             # 5b) 2026-11-29 第六轮（用户截图 #2「设置边框用不了这么宽」）：
             #     「界面按钮」的开关网格必须**按可用宽度自适应列数**，
@@ -4006,8 +4016,28 @@ def check_customization(app: QApplication) -> None:
             #        **"允许变窄"和"真的重排"是两件事** —— 断言必须落到几何上。
             _grid_widget = next(iter(dialog._button_switches.values())).parentWidget()
             assert _grid_widget is not None, "找不到按钮网格容器"
+            # 2026-11-30（用户第四张截图「设置界面宽度拉到刚好显示一行四个
+            # 就可以了」）：面板宽度下限现在钉在**四列**需求上，实测 503px
+            # → 面板 563px；网格稳定排 4 列，不再随窄面板掉到 3 列。
+            # ⛔ 别把这里改回 `2 <= _cols <= 4`：那会让"面板没拉宽"漏检。
             _cols = _grid_widget._columns
-            assert 2 <= _cols <= 4, f"按钮网格列数越界：{_cols}"
+            assert _cols == 4, f"开关网格应是四列（用户要一行四个），实得 {_cols}"
+            assert _grid_widget.minimumSizeHint().width() \
+                >= _grid_widget._column_demand(4), \
+                "网格最小宽没钉在四列需求上（面板会被收窄回三列）"
+
+            # 2026-11-30 第五张截图（「字数多的往左边的几列放，每一行从左往右
+            # 字数逐渐减小」）：每组内部按字数降序，跨组不重排（三个组小标题
+            # 保留）。字数口径 = 去空格字符数；并列时中文多的在左。
+            for _gname, _items in _grid_widget._groups.items():
+                _lens = [len(lab.replace(" ", "")) for _k, lab in _items]
+                assert _lens == sorted(_lens, reverse=True), \
+                    (f"「{_gname}」组的开关没按字数从左到右递减：{_lens}")
+            # 三个总标题已删（用户截图 #1 #2 #3「这个不需要 / 这些也是」）：
+            _old_caps = [w.text() for w in dialog.findChildren(QLabel)
+                         if w.objectName() == "groupCaption"
+                         and w.text() in ("其它", "数据与接口", "界面按钮")]
+            assert not _old_caps, f"这三个分组标题应删掉：{_old_caps}"
             _need = _grid_widget._column_demand(_cols)
             assert _need <= _grid_widget.width() + 1, \
                 (f"按钮网格按 {_cols} 列排，需要 {_need}px 但只有 "
@@ -4245,9 +4275,15 @@ def check_customization(app: QApplication) -> None:
             assert _xs == sorted(_xs), f"四颗按钮顺序乱了：{_xs}"
             assert all(_b.minimumWidth() <= _b.width() for _b in _log_btns), \
                 "导出按钮最小宽超过自身宽（反馈文字会把等宽挤散）"
-            assert dialog.form.minimumSize().width() <= 430, \
-                (f"表单最小宽 {dialog.form.minimumSize().width()} > 430 —— "
-                 f"面板又变宽了（用户截图 #5 要更窄）")
+            # 2026-11-30：用户第四张截图「设置界面宽度拉到刚好显示一行四个
+            # 就可以了」—— 面板宽度下限由**四列网格需求**决定（503），
+            # 不再是第十一轮"越窄越好"的 430。判据：表单宽 = 四列需求
+            # （差 ≤ 2px），既不能退回三列的 418、也不该多留一大块空白。
+            _form_w = dialog.form.minimumSize().width()
+            assert abs(_form_w - _grid_widget._column_demand(4)) <= 2, \
+                (f"表单最小宽 {_form_w} ≠ 四列需求 "
+                 f"{_grid_widget._column_demand(4)} —— "
+                 f"面板没做到『刚好一行四个』")
 
             # 5d-7) 截图 #9「这个放到显示时间戳的上方」：
             #   「高亮异常数据」必须排在「时间戳显示」那一排**上面**。
