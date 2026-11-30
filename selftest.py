@@ -4071,10 +4071,14 @@ def check_customization(app: QApplication) -> None:
             #       ③ 每列**最宽那颗**的间隙正好 = GAP
             #          （证明 COLUMN_SLACK 确实归零，没有白留的 6px）。
             from ui_controls import Switch as _SwCls
+            # 2026-12-01：开关改 column-major 填充（第一列字数最多、越右越少），
+            # 列号口径同步改成 index // rows_per_col（每组独立算 rows_per_col），
+            # 与 _ButtonGrid._relayout/_column_widths/_column_demand 三处一致。
             _key_col = {}
             for _gname, _items in _grid_widget._groups.items():
+                _rpc = max(1, (len(_items) + _cols - 1) // _cols)
                 for _idx, (_k, _lab) in enumerate(_items):
-                    _key_col[_k] = _idx % max(1, _cols)
+                    _key_col[_k] = _idx // _rpc
             _col_w: dict[int, float] = {}
             for _k, _sw in _grid_widget.switches.items():
                 _c = _key_col.get(_k, 0)

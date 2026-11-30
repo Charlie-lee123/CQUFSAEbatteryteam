@@ -452,10 +452,18 @@ class _ButtonGrid(QWidget):
             # 分组标题整行跨满（跨几列都读得通，见类注释）
             grid.addWidget(self._tags[group], row, 0, 1, columns)
             row += 1
+            # 用户 2026-12-01（截图 5）：**按列优先**填充——每组 items 已按字数
+            # 降序，令 rows_per_col = ceil(len(items)/columns)，再把 index 映射成
+            # row = index % rows_per_col、col = index // rows_per_col。于是第一列
+            # 收下字数最多的那批、最右列是字数最少的，符合"左边列字数最多、
+            # 越往右越少"（原 row-major 逐行填会造成左右列字数交错）。
+            # ⛔ 不跨组全局重排：每组独立算 rows_per_col，三个组小标题保留。
+            rows_per_col = max(1, (len(items) + columns - 1) // columns)
             for index, (key, _label) in enumerate(items):
                 grid.addWidget(self.switches[key],
-                               row + index // columns, index % columns)
-            row += (len(items) + columns - 1) // columns
+                               row + index % rows_per_col,
+                               index // rows_per_col)
+            row += rows_per_col
         # 余量**全部丢给末尾空列**（真实列不吃 stretch），并给每列钉上它
         # **真正需要的**最小宽。
         #
@@ -515,8 +523,12 @@ class _ButtonGrid(QWidget):
         for col in range(columns):
             widest = 0
             for items in groups:
+                # 与 _relayout 同一套 column-major 口径：每组独立算 rows_per_col，
+                # 列号 = index // rows_per_col（不再是 index % columns）。否则列宽
+                # 按错列取最宽，短文字列会被撑宽/长文字列被裁。
+                rows_per_col = max(1, (len(items) + columns - 1) // columns)
                 for index, (key, _label) in enumerate(items):
-                    if index % columns != col:
+                    if index // rows_per_col != col:
                         continue
                     toggle = self.switches.get(key)
                     if toggle is not None:
@@ -541,8 +553,11 @@ class _ButtonGrid(QWidget):
         for col in range(columns):
             widest = 0
             for items in groups:
+                # 同 _column_widths：column-major 列号 = index // rows_per_col，
+                # 每组独立算 rows_per_col。三处口径必须一致，否则列宽算错裁字。
+                rows_per_col = max(1, (len(items) + columns - 1) // columns)
                 for index, (key, _label) in enumerate(items):
-                    if index % columns != col:
+                    if index // rows_per_col != col:
                         continue
                     toggle = self.switches.get(key)
                     if toggle is not None:
@@ -2344,17 +2359,30 @@ class SettingsDialog(QDialog):
         self.lbl_splash_path = _PathLabel(
             Path(path).name if path else "未选择文件", ui_font(10.5))
         self.lbl_splash_path.setObjectName("groupCaption")
-        self.lbl_splash_path.setMinimumWidth(1)
+        # 用户 2026-12-01：两颗按钮 pad 14→20 + 按钮间/行尾两枚等权 stretch 后，
+        # 路径标签若只靠 stretch=1 跟它们竞争，会被挤到 58px <「未选择文件」
+        # 需要的 70px（selftest 5d-5b 钉住必须完整显示）。钉一个"刚好装下全文"
+        # 的下限：stretch=1 仍让它在有余量时吃满，只在空间紧张时保底；不影响
+        # 按钮间与行尾那两枚 stretch 的等权关系，也不顶宽面板（字段区远宽于此）。
+        self.lbl_splash_path.setMinimumWidth(
+            self.lbl_splash_path.fontMetrics().horizontalAdvance(
+                self.lbl_splash_path._full) + 4)
         self.lbl_splash_path.setToolTip(path or "选「自定义文件…」后在这里显示文件名")
-        btn_pick = InkButton("选择文件…", variant="ghost", pad=14)
+        # 用户 2026-12-01（截图 4）：两颗按钮**均匀排列**，且框稍大一点。
+        # pad 14 → 20（按钮宽 94→100、48→54）；两颗之间与行尾各一枚等权
+        # stretch，让按钮间距与行尾空白相等。⛔ 路径标签仍用 _PathLabel
+        # （"未选择文件"必须完整显示），stretch=1 吃掉剩余宽度；tooltip 不动。
+        btn_pick = InkButton("选择文件…", variant="ghost", pad=20)
         btn_pick.clicked.connect(self._on_splash_pick)
-        btn_preview = InkButton("预览", variant="ghost", pad=14)
+        btn_preview = InkButton("预览", variant="ghost", pad=20)
         btn_preview.clicked.connect(self._on_splash_preview)
         row = QHBoxLayout()
         row.setSpacing(8)
         row.addWidget(self.lbl_splash_path, 1)
         row.addWidget(btn_pick)
+        row.addStretch(1)
         row.addWidget(btn_preview)
+        row.addStretch(1)
         form.addRow(self._label("动画文件"), self._row(row))
 
     def _on_splash_changed(self, index: int) -> None:
@@ -2948,13 +2976,11 @@ class SettingsDialog(QDialog):
             row = QHBoxLayout()
             row.setSpacing(14)
             row.addWidget(field_cells)
-            # 「电芯个数」和「温度采集个数」是两组，中间多让一些空（用户
-            # 2026-10-23："之间的空可以稍微大一些"）—— 14px 的行距里两组
-            # 标签几乎贴在一起，看不出是两回事。
-            # 2026-11-29 第十一轮：36 → 28。两组的名字从缩写的「电芯数/温度数」
-            # 改回完整量词之后本行长了约 45px，这里让出 8px 顶一部分；
-            # 28 仍明显大于行内 14 的默认间距，"两组"的读法没丢。
-            row.addSpacing(28)
+            # 用户 2026-12-01（截图 3）：两组**均匀排列**，中间的空白与行尾空白
+            # 相等。换成等权 stretch（与末尾那枚同权），不再是固定 28px。
+            # ⛔ 标签文案 / MODULE_INPUT_W=44 / 逐车语义都不动；"两组"的读法
+            #    现在靠等间距而非固定间距体现。
+            row.addStretch(1)
             row.addWidget(field_temps)
             row.addStretch(1)
             label = self._label(f"Module {index + 1}")
@@ -4332,11 +4358,18 @@ class SettingsDialog(QDialog):
         log_row = QHBoxLayout()
         log_row.setContentsMargins(0, 0, 0, 0)
         log_row.setSpacing(6)
+        # 用户 2026-12-01（截图 2）：四颗**均匀排列**，不再挤在左边、右边一大片空。
+        # 每两颗之间各一枚等权 stretch + 末尾一枚（同 MCP 行的写法）：
+        # btn · stretch · btn · stretch · btn · stretch · btn · stretch。
+        # ⛔ pad=14 / 每颗 99px / 间距 6 / 一排四颗都不动（见上面那段红线）。
         log_row.addWidget(self.btn_export_log)
+        log_row.addStretch(1)
         log_row.addWidget(self.btn_open_log_dir)
+        log_row.addStretch(1)
         log_row.addWidget(self.btn_export_csv)
+        log_row.addStretch(1)
         log_row.addWidget(self.btn_export_json)
-        log_row.addStretch(1)                    # 余量归行尾，与其它小节同一左缘
+        log_row.addStretch(1)
         holder = QWidget()
         column = QVBoxLayout(holder)
         column.setContentsMargins(0, 0, 0, 0)

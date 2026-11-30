@@ -1869,7 +1869,13 @@ class ChevronComboBox(QComboBox):
         #    直接出屏（用户点名"部分显示到屏幕外"）。这里统一夹进屏幕可用区。
         width = min(geo.width(),
                     max(160, screen_area.width() - _POPUP_SCREEN_MARGIN * 2))
-        x = min(anchor.x(), screen_area.right() + 1 - width - _POPUP_SCREEN_MARGIN)
+        # 用户 2026-12-01「展开后不居中了」：弹层中心对齐控件中心，不再让左缘
+        # 贴控件左缘（历史采样间隔控件只有 80px、弹层约 160px，左对齐后会明显
+        # 偏右）。重心公式基于控件本宽 self.width() 与弹层 width 之差，随后仍
+        # 按原两句夹进屏幕可用区（先顶右边界、再推离左边界）。⛔ 只换 x 起点，
+        # 下方展开 / 下方不够翻上方 / 吸附整行三段逻辑一律不动。
+        x = anchor.x() + (self.width() - width) // 2
+        x = min(x, screen_area.right() + 1 - width - _POPUP_SCREEN_MARGIN)
         x = max(x, screen_area.left() + _POPUP_SCREEN_MARGIN)
         # 一律贴控件下方展开。下方空间不够时**压矮弹层**（列表自己滚），
         # 而不是翻到控件上方 —— 翻上去动画方向就反了，跟别的下拉不一致
