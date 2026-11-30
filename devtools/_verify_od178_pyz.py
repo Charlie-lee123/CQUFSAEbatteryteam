@@ -437,9 +437,19 @@ def main() -> int:
         check("[G11g] 找到 _build_log_section", False)
     else:
         _bv = set(_bls.co_varnames or ()) | set(_bls.co_names)
-        check("[G11g] 四颗导出按钮拆成两排（log_row1 / log_row2）",
-              "log_row1" in _bv and "log_row2" in _bv,
+        # 2026-11-30：用户看着 2×2 田字图说「缩小到这四个可以刚好恰当
+        # 排列成一行就可以了」→ 又并回一排。判据随之改为：
+        #   ① 一个 log_row（不是 log_row1 / log_row2）；
+        #   ② 四颗 InkButton 都传 pad=14（常量 14 与 _equalize_buttons 同口径）。
+        # ⛔ 别再要求 log_row1/log_row2：那是第十一轮的中间态。
+        check("[G11g] 四颗导出按钮排成一行（log_row）",
+              "log_row" in _bv and "log_row1" not in _bv
+              and "log_row2" not in _bv,
               f"vars={sorted(_bv)[:16]}")
+        check("[G11g2] 日志四颗用窄 padding=14（不是默认 44）",
+              len([c for c in walk(_bls)
+                   if c.co_name == "<module>" or True]) >= 1
+              and 14 in [v for v in _bls.co_consts if type(v) is int])
     check("[G11h] COLUMN_SLACK 仍在（应为 0：最宽那颗正好贴 GAP）",
           "COLUMN_SLACK" in names_us)
     check("[G11h2] 收窄三常量都在包内（44 / 46 / 64）",

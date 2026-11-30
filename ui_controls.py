@@ -219,9 +219,15 @@ class InkButton(QPushButton):
     """药丸按钮。primary 是墨色实底（主操作），ghost 是浅底描边（次操作）。"""
 
     def __init__(self, text: str = "", variant: str = "ghost",
-                 parent: QWidget | None = None) -> None:
+                 parent: QWidget | None = None,
+                 pad: int = 44) -> None:
+        # 2026-11-30：`pad` 让**个别密集排布**的按钮（日志那四颗并排一行）
+        # 能收窄左右内边距；默认 44 维持全产品原有观感，别动其它调用点。
+        # ⚠️ 反馈文字会临时换上更长的 text（"✓ 0000 行"），`setText` 重算
+        #    sizeHint 时也用这枚 pad，才不会把等宽的一排当场顶宽。
         super().__init__(text, parent)
         self._variant = variant
+        self._ink_pad = int(pad)
         self._hover = 0.0
         self._press = 0.0
         # 可用度 0~1（禁用态过渡用）。初值按当前状态，避免首帧闪一下。
@@ -245,7 +251,7 @@ class InkButton(QPushButton):
 
     def _apply_size_hint(self) -> None:
         metrics = QFontMetrics(self.font())
-        width = metrics.horizontalAdvance(self.text()) + 44
+        width = metrics.horizontalAdvance(self.text()) + self._ink_pad
         height = max(34, metrics.height() + 16)
         self.setMinimumSize(width, height)
 

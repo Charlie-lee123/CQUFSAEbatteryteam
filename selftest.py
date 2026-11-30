@@ -4203,19 +4203,24 @@ def check_customization(app: QApplication) -> None:
                     assert _shown.replace("\n", "") == _w._full, \
                         (f"路径显示不完整：{_shown!r} ≠ {_w._full!r}")
 
-            # 5d-6) 截图 #5「设置界面的宽还可以继续缩窄」：
-            #   面板下限不许再被「日志」那一行四颗并排按钮顶住
-            #   （并排时 = 4×129 + 3×8 = 540 → 面板 600）。
-            #   两条：① 四颗导出按钮必须**分两排**（田字）；② 表单最小宽 ≤ 430。
-            _bl, _bc = dialog.btn_export_log, dialog.btn_export_csv
-            _y1 = _bl.mapTo(dialog, QPoint(0, 0)).y()
-            _y2 = _bc.mapTo(dialog, QPoint(0, 0)).y()
-            assert _y2 > _y1, \
-                (f"四颗导出按钮又并回一行了（面板会被顶到 600）："
-                 f"导出日志 y={_y1} / 数据 CSV y={_y2}")
-            assert _bl.mapTo(dialog, QPoint(0, 0)).x() == \
-                _bc.mapTo(dialog, QPoint(0, 0)).x(), \
-                "导出按钮两排的左缘没对齐（四颗必须等宽）"
+            # 5d-6) 日志四颗导出按钮：2026-11-30 用户看着 2×2 田字那张图说
+            #   「缩小到这四个可以刚好恰当排列成一行就可以了」。
+            #   于是：① 四颗同一排（y 相同）；② 四颗等宽、间距递增 6px；
+            #         ③ 仍然窄到不顶宽面板（每颗 99 = 文字 85 + pad 14，
+            #            4×99 + 3×6 = 414 ≤ 字段区 418 → 表单 418 / 面板 476）。
+            #   ⛔ 别再断言"分两排" —— 那是第十一轮中间态；也别让 pad 退回 44
+            #      （4×129+3×8=540 → 面板 600，用户明确不要）。
+            _log_btns = (dialog.btn_export_log, dialog.btn_open_log_dir,
+                         dialog.btn_export_csv, dialog.btn_export_json)
+            _ys = {_b.mapTo(dialog, QPoint(0, 0)).y() for _b in _log_btns}
+            assert len(_ys) == 1, \
+                f"四颗导出按钮不在同一排（用户要排成一行）：y={sorted(_ys)}"
+            _ws = {_b.width() for _b in _log_btns}
+            assert len(_ws) == 1, f"四颗导出按钮不等宽：{sorted(_ws)}"
+            _xs = [_b.mapTo(dialog, QPoint(0, 0)).x() for _b in _log_btns]
+            assert _xs == sorted(_xs), f"四颗按钮顺序乱了：{_xs}"
+            assert all(_b.minimumWidth() <= _b.width() for _b in _log_btns), \
+                "导出按钮最小宽超过自身宽（反馈文字会把等宽挤散）"
             assert dialog.form.minimumSize().width() <= 430, \
                 (f"表单最小宽 {dialog.form.minimumSize().width()} > 430 —— "
                  f"面板又变宽了（用户截图 #5 要更窄）")

@@ -207,19 +207,24 @@ _VEHICLE_NUMBER_W = 74
 _INK_PAD = 44
 
 
-def _equalize_buttons(buttons, extra_texts=()) -> int:
+def _equalize_buttons(buttons, extra_texts=(), pad: int | None = None) -> int:
     """把一排按钮锁成同一宽度（取最大者），返回该宽度。
 
     ``extra_texts`` 是**运行时会临时印在按钮上**的文字（"✓ 123 行" / "✓ +2 台"
     这类原地反馈）：必须一起算进来。否则反馈一长，``InkButton.setText`` 里的
     ``setMinimumSize`` 会把那一颗顶宽 —— 一排里瞬间不等宽，对齐当场破掉。
+
+    ``pad`` 覆盖内边距：默认走 ``_INK_PAD``(44)；**日志那四颗**要在一排里
+    塞进窄面板，单独收成 16（见 _build_log_section）。⚠️ 必须与每颗
+    ``InkButton(pad=...)`` 一致，否则 setText 重算时会顶开等宽。
     """
     live = [button for button in buttons if button is not None]
     if not live:
         return 0
     metrics = QFontMetrics(live[0].font())
     texts = [button.text() for button in live] + [str(text) for text in extra_texts]
-    width = max(metrics.horizontalAdvance(text) for text in texts) + _INK_PAD
+    width = max(metrics.horizontalAdvance(text) for text in texts) + (
+        _INK_PAD if pad is None else pad)
     for button in live:
         button.setFixedWidth(width)
     return width
@@ -4247,10 +4252,10 @@ class SettingsDialog(QDialog):
             Qt.TextInteractionFlag.TextSelectableByMouse)
 
         # 一键导出（用户点名）：把日志另存到用户挑的位置，方便发给别人排查。
-        self.btn_export_log = InkButton("导出日志", variant="ghost")
+        self.btn_export_log = InkButton("导出日志", variant="ghost", pad=14)
         self.btn_export_log.setToolTip("把日志文件另存为一份，方便发给别人排查问题")
         self.btn_export_log.clicked.connect(self._export_log)
-        self.btn_open_log_dir = InkButton("打开文件夹", variant="ghost")
+        self.btn_open_log_dir = InkButton("打开文件夹", variant="ghost", pad=14)
         self.btn_open_log_dir.setToolTip("在资源管理器里打开日志所在的文件夹")
         self.btn_open_log_dir.clicked.connect(
             lambda: QDesktopServices.openUrl(
@@ -4258,62 +4263,50 @@ class SettingsDialog(QDialog):
         # 结构化导出（2026-10-30 用户要求："本轮数据 → CSV/JSON，而不是只有日志文本"）：
         # 日志是给人看的，这两颗按钮是给 Excel / pandas 用的 —— 数据从
         # rx_export 的采集缓存来（主窗口在 _emit_block 里喂原始文本）。
-        self.btn_export_csv = InkButton("数据 CSV", variant="ghost")
+        self.btn_export_csv = InkButton("数据 CSV", variant="ghost", pad=14)
         self.btn_export_csv.setToolTip(
             "把已接收的数据导出成**宽表**：一行 = 某一轮的某个模组，"
             "电芯/温度各自展开成列，直接进 Excel 或 pandas")
         self.btn_export_csv.clicked.connect(lambda: self._export_data("csv"))
-        self.btn_export_json = InkButton("数据 JSON", variant="ghost")
+        self.btn_export_json = InkButton("数据 JSON", variant="ghost", pad=14)
         self.btn_export_json.setToolTip(
             "把已接收的数据导出成**嵌套结构**：rounds → modules → cells/temps，"
             "带单位，适合脚本二次处理")
         self.btn_export_json.clicked.connect(lambda: self._export_data("json"))
 
-        # 四颗**统一等宽**（用户 2026-11-01「四颗边框一样大」）：田字两排的左缘
-        # 对齐全靠这一句 —— 四颗同宽 ⇒ 第 2 列起笔恒等于 129+8。
+        # 四颗**统一等宽**（用户 2026-11-01「四颗边框一样大」）：
         # `extra_texts` 是按下后临时换上的反馈文字，必须提前算进宽度，
-        # 否则「✓ 0000 行」会把按钮顶宽、两排当场错位。
+        # 否则「✓ 0000 行」会把按钮顶宽、一排当场错位。
+        #
+        # 2026-11-30（用户看着 2×2 田字那张图说：「缩小到这四个可以刚好
+        # 恰当排列成一行就可以了」）—— **收窄后并回一排**：
+        #   · 四颗的 `InkButton(pad=14)`（不是默认 44），宽度 =
+        #     最长文字「打开文件夹」85 + 14 = **99**
+        #     （运行时反馈「✓ 0000 行」79 + 14 = 93 < 99，撑不破）；
+        #   · 行距 6 → 4×99 + 3×6 = **414**，正好塞进 418 的字段区，
+        #     面板维持第十一轮的 476（不再退回 600）。
+        # ⚠️ `pad=14` 必须同时传给 `_equalize_buttons` —— 那里算的是同一条
+        #    「文字 advance + pad」公式；两边不一致，setText 反馈一出现
+        #    就会顶宽、把这一排挤散。
+        # ⛔ 别再把这四颗改回默认 pad=44：那会回到 4×129+3×8=540、面板 600。
         _equalize_buttons(
             (self.btn_export_log, self.btn_open_log_dir,
              self.btn_export_csv, self.btn_export_json),
-            extra_texts=("✓ 已导出", "✓ 0000 行", "✓ 000 轮"))
-        # ------------------------------------------------------------
-        # 2026-11-29 第十一轮（用户截图 #5「我觉得设置界面的宽还可以继续缩窄」）：
-        # **并排四颗 → 2×2 田字**。这是面板宽度的最后一道闸。
-        #
-        # 实测（_check/_probe_r11_logrow.py）：四颗每颗 129 宽 ——
-        #   最长文字「打开文件夹」85（且必须装得下运行时的「✓ 0000 行」79）
-        #   + `_INK_PAD`(44) = 129
-        #   → 4×129 + 3×8 = **540**，比第二名（Module 行 418）宽 122px，
-        #     表单最小宽被它一家顶到 540 → 面板 600（+chrome 48 +滚动条 12）。
-        # 只有两条减法：
-        #   · 压 `_INK_PAD` / 缩文字 —— 四颗仍并排，最多让出 60px，够不到 418；
-        #   · **不并排** —— 两排各两颗，行宽 2×129 + 8 = **266**，一步到位。
-        # 取后者。历史语境：2026-10-31 本来就是田字（当时同样为了压宽），
-        # 2026-11-01 用户点名「并成一行」才并的，那会儿面板还不是瓶颈。
-        # ⚠️ 代价：这一节多约 40px 高（面板本来就能上下滚）。
-        # ⛔ 别再并回一行：并排 = 面板下限 +122px，用户当前明确要窄。
-        # 两排**左缘对齐**靠的是"四颗等宽"（`_equalize_buttons` 统一过），
-        # 所以两行各自 addWidget 就能对齐，不需要 QGridLayout。
-        log_row1 = QHBoxLayout()
-        log_row1.setContentsMargins(0, 0, 0, 0)
-        log_row1.setSpacing(8)
-        log_row1.addWidget(self.btn_export_log)      # 导出日志
-        log_row1.addWidget(self.btn_open_log_dir)    # 打开文件夹
-        log_row1.addStretch(1)                       # 多余宽度留在行尾（别顶开）
-        log_row2 = QHBoxLayout()
-        log_row2.setContentsMargins(0, 0, 0, 0)
-        log_row2.setSpacing(8)
-        log_row2.addWidget(self.btn_export_csv)      # 数据 CSV
-        log_row2.addWidget(self.btn_export_json)     # 数据 JSON
-        log_row2.addStretch(1)
+            extra_texts=("✓ 已导出", "✓ 0000 行", "✓ 000 轮"), pad=14)
+        log_row = QHBoxLayout()
+        log_row.setContentsMargins(0, 0, 0, 0)
+        log_row.setSpacing(6)
+        log_row.addWidget(self.btn_export_log)
+        log_row.addWidget(self.btn_open_log_dir)
+        log_row.addWidget(self.btn_export_csv)
+        log_row.addWidget(self.btn_export_json)
+        log_row.addStretch(1)                    # 余量归行尾，与其它小节同一左缘
         holder = QWidget()
         column = QVBoxLayout(holder)
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(6)
         column.addWidget(self.lbl_log_path)      # 完整路径独占一行
-        column.addLayout(log_row1)               # 第一排：这一份日志文件
-        column.addLayout(log_row2)               # 第二排：这份接收数据
+        column.addLayout(log_row)                # 四颗等宽、同一排、靠左
         form.addRow(self._row(column))
 
         # ---- 接收历史 ----
