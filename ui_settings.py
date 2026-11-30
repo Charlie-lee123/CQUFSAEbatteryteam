@@ -2359,14 +2359,12 @@ class SettingsDialog(QDialog):
         self.lbl_splash_path = _PathLabel(
             Path(path).name if path else "未选择文件", ui_font(10.5))
         self.lbl_splash_path.setObjectName("groupCaption")
-        # 用户 2026-12-01：两颗按钮 pad 14→20 + 按钮间/行尾两枚等权 stretch 后，
-        # 路径标签若只靠 stretch=1 跟它们竞争，会被挤到 58px <「未选择文件」
-        # 需要的 70px（selftest 5d-5b 钉住必须完整显示）。钉一个"刚好装下全文"
-        # 的下限：stretch=1 仍让它在有余量时吃满，只在空间紧张时保底；不影响
-        # 按钮间与行尾那两枚 stretch 的等权关系，也不顶宽面板（字段区远宽于此）。
-        self.lbl_splash_path.setMinimumWidth(
-            self.lbl_splash_path.fontMetrics().horizontalAdvance(
-                self.lbl_splash_path._full) + 4)
+        # 两颗按钮 pad=20 + 两枚等权 stretch 后，路径标签靠 stretch=1 竞争可能被
+        # 挤到 58px <「未选择文件」70px。钉一个**固定**下限 80px 保证短文案完整；
+        # ⛔ 绝不能钉成「全文 advance+4」—— 长动画文件名会按这个下限把面板从
+        #    533 顶到 710（独立 QA 实测），违反 _PathLabel「不顶宽面板」铁律。
+        #    长文件名由 _refit 折两行 + 尾部省略（全文仍在 tooltip），不需顶宽。
+        self.lbl_splash_path.setMinimumWidth(80)
         self.lbl_splash_path.setToolTip(path or "选「自定义文件…」后在这里显示文件名")
         # 用户 2026-12-01（截图 4）：两颗按钮**均匀排列**，且框稍大一点。
         # pad 14 → 20（按钮宽 94→100、48→54）；两颗之间与行尾各一枚等权
