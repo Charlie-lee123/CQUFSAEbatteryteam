@@ -4327,6 +4327,60 @@ def check_customization(app: QApplication) -> None:
                 (f"MCP 行三处空白不均匀（stretch 或 spacing 不对）："
                  f"{_blanks}, spacing={_mcp_spacing}")
 
+            # 5e) 2026-11-30 五条截图（EKF 默认 / 未选择完整 / 行数等距 /
+            #     动画行均匀 / 天数居中）
+            # #1 EKF 默认 True（用户「改成四状态EKF算法」）；关掉仍可回退。
+            _ekf_spec = [s for s in _cz.specs() if s["key"] == "soc_ekf4"]
+            assert _ekf_spec and _ekf_spec[0]["default"] is True, \
+                "SOC 四状态 EKF 的默认值不是 True（用户要默认走 EKF）"
+
+            # #2 车号下拉「未选择」完整（框加宽到编辑区 ≥ 文字 advance）
+            _vc = dialog.cmb_vehicle_number
+            _ve = _vc.lineEdit()
+            assert _ve is not None \
+                and _ve.width() >= _vc.fontMetrics().horizontalAdvance("未选择"), \
+                (f"车号框装不下「未选择」：编辑区 "
+                 f"{_ve.width() if _ve else '?'} < "
+                 f"{_vc.fontMetrics().horizontalAdvance('未选择')}")
+
+            # #3 电压/温度行数：两者"文字右缘 → 框左缘"视觉等距（都 10px）
+            _rh = next(i for i in range(dialog.form.rowCount())
+                       if (it := dialog.form.itemAt(
+                           i, _QFL.ItemRole.LabelRole)) is not None
+                       and it.widget() is not None
+                       and it.widget().text() == "电压行数")
+            _vlab = dialog.form.itemAt(_rh, _QFL.ItemRole.LabelRole).widget()
+            assert bool(_vlab.alignment() & Qt.AlignmentFlag.AlignRight), \
+                "「电压行数」标签没右对齐 → 到框的视觉间距比温度那半大"
+            _holder = dialog.form.itemAt(_rh, _QFL.ItemRole.FieldRole).widget()
+            _tlab = [w for w in _holder.findChildren(_QW)
+                     if type(w).__name__ == "QLabel"
+                     and w.parentWidget() is _holder
+                     and w.text() == "温度行数"]
+            assert len(_tlab) == 1, "找不到「温度行数」行内小字"
+
+            # #4 动画文件行三件等宽 + 等距（路径不再被压成 1px）
+            _pp = dialog.lbl_splash_path.parentWidget()
+            _pl = _pp.layout()
+            _pv = [(_pl.itemAt(i).widget(),
+                    _pl.itemAt(i).geometry().x())
+                   for i in range(_pl.count())
+                   if _pl.itemAt(i).widget() is not None]
+            _pv.sort(key=lambda pair: pair[1])
+            assert len(_pv) == 3, f"动画文件行应有 3 件，实得 {len(_pv)}"
+            assert dialog.lbl_splash_path.width() >= \
+                dialog.lbl_splash_path.fontMetrics().horizontalAdvance(
+                    "未选择文件"), \
+                "动画文件路径被压窄（「未选择文件」显示不全）"
+            _pw = sorted({w.width() for w, _x in _pv})
+            assert _pw[-1] - _pw[0] <= 2, \
+                f"动画行三件不等宽（Qt 三等分有 1px 舍入，容 2px）：{_pw}"
+
+            # #5 天数框文字水平居中
+            assert bool(dialog.spin_db_days.alignment()
+                        & Qt.AlignmentFlag.AlignHCenter), \
+                "「近 N 天」数字没居中"
+
             # ---- 6) 本轮的用户要求：字段对齐 / 输入框内文字上下留白一致 /
             #         滚轮不许改数字 ----
             # 6a) 所有字段共用同一个左边缘。以前「主题/毛玻璃」一张表单、每个分节

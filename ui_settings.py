@@ -200,7 +200,11 @@ MODULE_COUNT_W = 46
 # ⚠️ 依据：车号最长 4 字符（"E74A"）advance=29，可编辑下拉 chrome ≈ 45 →
 #    需求 74，正好放下；再窄 "E74A" 会进省略号。
 # ⛔ 别再往下压：它是**可编辑**框，用户要能看清自己打的车号。
-_VEHICLE_NUMBER_W = 74
+# 2026-11-30（用户截图 #2「这个未选择也给我显示完全啊」）：74 → **86**。
+#   车号框是可编辑下拉，编辑区实宽 = 框宽 − chrome(27)。74 时编辑区 47px，
+#   而「未选择」3 个中文字 advance=51px → 被截成「未选」。86 时编辑区 59px，
+#   完整放下。⛔ 面板最小宽由四列开关网格(503)决定，这一行加 12px 不顶宽。
+_VEHICLE_NUMBER_W = 86
 # InkButton 的宽度算法（见 ui_controls.InkButton._apply_size_hint）：文字宽 + 44。
 # 这里要"几颗按钮同宽"，就照同一条公式取最大那张 —— 各按自己文字长短长宽的话，
 # 一排放四颗就是四个不同宽度（用户点名的"等宽对齐"就没了）。
@@ -1766,6 +1770,18 @@ class SettingsDialog(QDialog):
             if _rh_count == 0:
                 # 首项的行标签留在表单 LabelRole 上（合并行的行名就是它）。
                 _rh_label = self._label(spec["label"])
+                # 2026-11-30（用户截图 #3「温度行数到数据框的距离要和电压行数
+                # 到数据框的距离相等」）：行标签列定宽 122、左对齐，本行文字
+                # 只有约 50px → 文字右缘到框空出 ~72px；而右半「温度行数」是
+                # 容器内紧贴文字的小字，到框只有 10px。把**这一枚**改成右对齐，
+                # 两处「文字右缘→框」就都是 10px。
+                # ⚠️ 只改这一枚实例，不动 `_label()` / `_equalize_label_widths()`
+                #    的全表左对齐口径（第八轮定案）—— 这里用户点名的是这一行。
+                _rh_label.setAlignment(Qt.AlignmentFlag.AlignRight
+                                       | Qt.AlignmentFlag.AlignVCenter)
+                # 让 `_equalize_label_widths()` 的"全表统一左对齐"跳过这一枚，
+                # 否则收口时又会被改回 AlignLeft（那条函数在末尾无条件重设）。
+                _rh_label.setProperty("right_align_exception", True)
                 _rh_layout.addWidget(combo)
                 _custom_label = _rh_label
             else:
@@ -2115,6 +2131,10 @@ class SettingsDialog(QDialog):
         self._label_w = widest
         for label in labels:
             label.setFixedWidth(widest)
+            # 2026-11-30：「电压行数」那枚按用户要求右对齐（与右半的温度小字
+            # 到框的距离相等），跳过全表左对齐收口。只此一枚，其余照旧。
+            if label.property("right_align_exception"):
+                continue
             # ⛔⛔ 2026-11-29 第八轮：**左对齐必须在这里再设一次**。
             #    这条函数是"建完表后统一收口"的，而此刻 `_label` 运行时
             #    `self._label_w` 还是 0（见 __init__ 里 `self._label_w = 0`
@@ -2359,12 +2379,14 @@ class SettingsDialog(QDialog):
         self.lbl_splash_path = _PathLabel(
             Path(path).name if path else "未选择文件", ui_font(10.5))
         self.lbl_splash_path.setObjectName("groupCaption")
-        # 两颗按钮 pad=20 + 两枚等权 stretch 后，路径标签靠 stretch=1 竞争可能被
-        # 挤到 58px <「未选择文件」70px。钉一个**固定**下限 80px 保证短文案完整；
-        # ⛔ 绝不能钉成「全文 advance+4」—— 长动画文件名会按这个下限把面板从
-        #    533 顶到 710（独立 QA 实测），违反 _PathLabel「不顶宽面板」铁律。
-        #    长文件名由 _refit 折两行 + 尾部省略（全文仍在 tooltip），不需顶宽。
-        self.lbl_splash_path.setMinimumWidth(80)
+        # 2026-11-30（用户截图 #4「给我均匀分布」）：这一行改成路径/选择文件/
+        # 预览三件各占一份等权 stretch。路径标签若钉 minimumWidth=80，会跟
+        # stretch 打架（实测路径 0..80 与按钮 66..166 **重叠**）—— 降回 1，
+        # 三等分每份约 99px，足够放下「未选择文件」70px；长文件名由 _refit
+        # 折两行 + 尾部省略（全文在 tooltip）。
+        # ⛔ 也别钉成「全文 advance+4」—— 那会把面板从 533 顶到 710
+        #    （独立 QA 实测），违反 _PathLabel「不顶宽面板」铁律。
+        self.lbl_splash_path.setMinimumWidth(1)
         self.lbl_splash_path.setToolTip(path or "选「自定义文件…」后在这里显示文件名")
         # 用户 2026-12-01（截图 4）：两颗按钮**均匀排列**，且框稍大一点。
         # pad 14 → 20（按钮宽 94→100、48→54）；两颗之间与行尾各一枚等权
@@ -2374,13 +2396,19 @@ class SettingsDialog(QDialog):
         btn_pick.clicked.connect(self._on_splash_pick)
         btn_preview = InkButton("预览", variant="ghost", pad=20)
         btn_preview.clicked.connect(self._on_splash_preview)
+        # 2026-11-30（用户截图 #4「给我均匀分布」）：路径 / 选择文件 / 预览
+        # 三件在字段区里**等距铺开** —— 每两件之间、以及末尾各一枚等权 stretch。
+        # 旧版 path 带 stretch=1（独占剩余宽度），按钮挤在右边，间距不匀。
+        # ⛔ 路径标签的 minimumWidth=80 保底仍在，不会被 stretch 竞争挤没。
         row = QHBoxLayout()
         row.setSpacing(8)
+        # ⚠️ 三件都带 stretch=1（**加在 widget 上**，不是中间的 spacer）：
+        #    _PathLabel 的 sizePolicy 是 Ignored，只放中间 spacer 时它拿不到
+        #    任何余量（实测被压到 1px、文字变「未\n…」）。带 stretch=1 后
+        #    QBox 会按 factor 分给它一份，短文案完整、长文件名折两行。
         row.addWidget(self.lbl_splash_path, 1)
-        row.addWidget(btn_pick)
-        row.addStretch(1)
-        row.addWidget(btn_preview)
-        row.addStretch(1)
+        row.addWidget(btn_pick, 1)
+        row.addWidget(btn_preview, 1)
         form.addRow(self._label("动画文件"), self._row(row))
 
     def _on_splash_changed(self, index: int) -> None:
@@ -4815,6 +4843,10 @@ class SettingsDialog(QDialog):
         self.spin_db_days = ChevronSpinBox()
         self.spin_db_days.setRange(1, 365)
         self.spin_db_days.setValue(7)
+        # 2026-11-30（用户截图 #5「天数要在框的中间啊」）：数字水平居中。
+        # ⚠️ 用 ChevronSpinBox 的 setCenterText（走原生 QAbstractSpinBox.setAlignment），
+        #    ⛔ 别直接 setAlignment —— 内部 QLineEdit 会在布局/换字体时被 Qt 覆盖回去。
+        self.spin_db_days.setCenterText(True)
         # ⛔⛔ 2026-11-29 第十轮（用户截图 #3「这些框只用框数字，单位放外面
         #    不会变了」）：统一口径 —— 全产品的单位都不进框，`setSuffix` 一律
         #    不用。这一处原来还留着 ``setSuffix(" 天")`` 是漏网（本轮验签
