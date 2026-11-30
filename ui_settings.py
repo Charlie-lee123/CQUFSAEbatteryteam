@@ -2223,7 +2223,7 @@ class SettingsDialog(QDialog):
         #    在 _build_theme_section 上方的手写循环里并成一行）。登记在这里是为了
         #    让"哪些 key 属于合并行"只有一个口径 —— 显隐/对齐/探针都按它判断，
         #    不会把合并行里的第二只控件当成独立字段去比对左边缘。
-        "volt_rows": ("电压数据行数", ("volt_rows", "temp_rows")),
+        "volt_rows": ("电压行数", ("volt_rows", "temp_rows")),
         "material": ("主题", ("material",)),
     }
     # 合并行前缀里属于**完整设置名**的那几个（不是"年"/"~"这类辅助标注）——
@@ -2307,13 +2307,23 @@ class SettingsDialog(QDialog):
         form.addRow(self._label("开屏动画"), self.cmb_splash)
 
         path = splash_anim.custom_path()
-        self.lbl_splash_path = QLabel(Path(path).name if path else "未选择文件")
+        # 2026-11-30（用户「动画文件都没有显示完全」）：
+        #   病根 = 这一行字段区只有 291px，两颗按钮按默认 pad=44 占掉
+        #   124 + 78 + 2×8 = 218，路径标签只剩 **73px** ——
+        #   连「未选择文件」(85px) 都被硬裁成「未选择文」（真机截图实证）。
+        #   两刀：① 路径换成 _PathLabel（一行放不下折两行，第二行仍放不下
+        #          才尾部省略，完整文件名在 tooltip）；
+        #        ② 两颗按钮 pad=14 → 94 + 48 + 16 = 158，路径拿到 133px，
+        #          「未选择文件」完整显示，长文件名也能折两行读完。
+        #   ⚠️ 别退回普通 QLabel + 默认 pad：那就是用户截图里被裁的样子。
+        self.lbl_splash_path = _PathLabel(
+            Path(path).name if path else "未选择文件", ui_font(10.5))
         self.lbl_splash_path.setObjectName("groupCaption")
         self.lbl_splash_path.setMinimumWidth(1)
         self.lbl_splash_path.setToolTip(path or "选「自定义文件…」后在这里显示文件名")
-        btn_pick = InkButton("选择文件…", variant="ghost")
+        btn_pick = InkButton("选择文件…", variant="ghost", pad=14)
         btn_pick.clicked.connect(self._on_splash_pick)
-        btn_preview = InkButton("预览", variant="ghost")
+        btn_preview = InkButton("预览", variant="ghost", pad=14)
         btn_preview.clicked.connect(self._on_splash_preview)
         row = QHBoxLayout()
         row.setSpacing(8)

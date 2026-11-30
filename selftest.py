@@ -4188,11 +4188,13 @@ def check_customization(app: QApplication) -> None:
                  f"需要 {_pl.sizeHint().width()}")
 
             # 5d-5) 截图 #4「这些链接要显示完全，显示不下的可以显示两行」：
-            #   三处路径（日志 / 接收历史 / 会话数据库）用 _PathLabel：
+            #   四处路径（日志 / 接收历史 / 会话数据库 / 动画文件）用 _PathLabel：
             #   放不下就折**两行**，且折行后不许丢字符（最多尾部省略）。
+            #   ⚠️ 2026-11-30 动画文件那行从普通 QLabel 换过来（用户报
+            #      「动画文件都没有显示完全」）—— 从 3 处变**4 处**。
             _paths = [w for w in dialog.findChildren(_QW)
                       if type(w).__name__ == "_PathLabel"]
-            assert len(_paths) == 3, f"应有 3 个路径标签，实得 {len(_paths)}"
+            assert len(_paths) == 4, f"应有 4 个路径标签，实得 {len(_paths)}"
             for _w in _paths:
                 _shown = _w.text()
                 _lines = _shown.count("\n") + 1
@@ -4202,6 +4204,28 @@ def check_customization(app: QApplication) -> None:
                 if "…" not in _shown:
                     assert _shown.replace("\n", "") == _w._full, \
                         (f"路径显示不完整：{_shown!r} ≠ {_w._full!r}")
+
+            # 5d-5b) 动画文件那行「未选择文件」不能被按钮压扁
+            #   （2026-11-30 用户点名）：字段区 291px，两颗按钮默认 pad=44
+            #   会占掉 218 → 路径只剩 73px、连 70px 的文字都被裁。
+            #   现在两颗 pad=14（94+48），路径应拿到 ≥ 110px 完整显示。
+            _sp = dialog.lbl_splash_path
+            assert type(_sp).__name__ == "_PathLabel", \
+                "动画文件行仍是普通 QLabel（长文件名会被硬裁）"
+            _sp_need = _sp.fontMetrics().horizontalAdvance(_sp._full)
+            assert _sp.width() >= _sp_need, \
+                (f"动画文件路径被裁：宽 {_sp.width()} < 需要 {_sp_need}"
+                 f"（{_sp._full}）")
+
+            # 5d-5c) 行数两项标签改为短名（2026-11-30 用户「就写成电压行数
+            #   和温度行数就可以了」）。注册表 label 与合并行硬编码两处必须一致。
+            import customization as _cz_rows
+            _row_labels = {s["label"] for s in _cz_rows.specs()
+                           if s["key"] in ("volt_rows", "temp_rows")}
+            assert _row_labels == {"电压行数", "温度行数"}, \
+                f"行数标签未改短：{sorted(_row_labels)}"
+            assert dialog._MERGE_GROUPS["volt_rows"][0] == "电压行数", \
+                "合并行里硬编码的行标签与注册表不一致"
 
             # 5d-6) 日志四颗导出按钮：2026-11-30 用户看着 2×2 田字那张图说
             #   「缩小到这四个可以刚好恰当排列成一行就可以了」。
@@ -4253,8 +4277,15 @@ def check_customization(app: QApplication) -> None:
             _xs.sort()
             _blanks = [_xs[1][0] - _xs[0][1], _xs[2][0] - _xs[1][1],
                        dialog.btn_mcp_manual.parentWidget().width() - _xs[2][1]]
-            assert max(_blanks) - min(_blanks) <= 10, \
-                (f"MCP 行三处空白不等宽（用户要均匀）：{_blanks}")
+            # ⚠️ 三枚等权 stretch 分的是**同一份余量**，但中间两处空白还各含
+            #    一个 layout spacing(10)，末尾那处没有 —— 所以正确口径是
+            #    「前两处相等、末尾 = 前两处 − spacing」，不是"三处绝对相等"。
+            #    旧判据 `max-min <= 10` 卡在边界上，面板宽度 ±1 就假挂。
+            _mcp_spacing = dialog.btn_mcp_manual.parentWidget().layout().spacing()
+            assert abs(_blanks[0] - _blanks[1]) <= 2 \
+                and abs(_blanks[0] - _blanks[2] - _mcp_spacing) <= 2, \
+                (f"MCP 行三处空白不均匀（stretch 或 spacing 不对）："
+                 f"{_blanks}, spacing={_mcp_spacing}")
 
             # ---- 6) 本轮的用户要求：字段对齐 / 输入框内文字上下留白一致 /
             #         滚轮不许改数字 ----
