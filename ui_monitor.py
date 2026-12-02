@@ -117,10 +117,6 @@ class MonitorChart(QWidget):
         self.setMinimumHeight(92)
         self.setToolTip(f"{title or '通道'} 曲线（横轴为真实时间）")
 
-    def set_meta(self, title: str, unit: str) -> None:
-        self.title, self.unit = title, unit
-        self.update()
-
     def samples(self) -> list[tuple[float, float]]:
         return list(self._samples)
 
@@ -129,6 +125,18 @@ class MonitorChart(QWidget):
 
         兼容 ``[(ts, value), ...]`` 与裸数值序列（后者按 0..n-1 当横轴）。
         """
+        # 快路径：产品内两个调用点（历史回放 / 实时）传进来的都是已校验过的
+        # (float, float) 二元组，逐项 float() + NaN 判断纯属白跑；格式不符时
+        # 才落到下面的逐项兜底，语义不变。
+        if isinstance(values, (list, tuple)) and values:
+            first = values[0]
+            if (isinstance(first, (tuple, list)) and len(first) >= 2
+                    and isinstance(first[0], (int, float))
+                    and isinstance(first[1], (int, float))
+                    and first[0] == first[0] and first[1] == first[1]):
+                self._samples = list(values)
+                self.update()
+                return
         result: list[tuple[float, float]] = []
         for item in values or ():
             try:

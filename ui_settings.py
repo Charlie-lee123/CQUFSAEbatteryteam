@@ -21,14 +21,15 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QDate, QPoint, QRect, QSize, QThread, QTimer, Qt, Signal
+from PySide6.QtCore import QDate, QPoint, QRectF, QSize, QThread, QTimer, Qt, Signal
 from PySide6.QtNetwork import (
     QNetworkAccessManager,
 )
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
-    QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QMessageBox, QPlainTextEdit, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog,
+    QFormLayout, QFrame, QGraphicsBlurEffect, QGridLayout, QHBoxLayout, QLabel,
+    QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit,
+    QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 import app_log
@@ -36,7 +37,7 @@ import customization
 from ui_theme import apply_titlebar_theme
 from PySide6.QtGui import (
     QColor, QDesktopServices, QFontMetrics, QGuiApplication, QIntValidator,
-    QPainter, QPixmap,
+    QPainterPath,
 )
 from PySide6.QtCore import QUrl
 from ui_controls import (
@@ -91,6 +92,9 @@ BUTTON_COLUMNS = 4
 # 仍装得下 3 位数：12.5pt 下 "999" 实测 27px，44 的内层编辑框实宽约 32。
 # ⛔ 别再往下收：40 以下 "999" 会贴住圆角描边。
 MODULE_INPUT_W = 44
+# 逐模组行三处缝隙的 stretch 权重（见 `_rebuild_module_rows`）：
+#   余量 166 分给 (g−10) + g + g ⇒ g≈59；行首那枚要少 `_MERGE_GAP`(10) 份。
+_ROW_GAP_WEIGHT = 59
 # 独立下拉框（编码 / 蓝牙…）的宽度上限：**按内容定宽**，不再拉满整列。
 # 这些框里的值都很短（"utf-8"），铺满整行只会让人觉得空。
 FIELD_W = 210
@@ -715,6 +719,48 @@ def _vehicle_share_module():
     except ImportError:
         return None
     return vehicle_share
+
+
+def _popup_open() -> bool:
+    """当前有没有**下拉弹层**正开着（车号 / 赛季 / 编码…任何一个都算）。
+
+    ⛔⛔⛔ 第 18 次报障「动画运行的时候背景还有残留动画」的根治点之一。
+
+    弹层是**独立顶层窗**（``Qt.WindowType.Popup``），它不在数据区的父链上，
+    ``_veh_start()`` 从 ``self.form.parentWidget()`` 往上找一辈子也看不见它。
+    于是这条路径漏了：**弹层仍然开着**的时候用户在弹层里点 × 删车 / 改模组数 /
+    点「刷新」重建档案 —— 这些都直接调 ``_veh_start()``，转场照常跑 1.5 秒，
+    于是弹层下面的车号数据区还在糊着。屏幕上就是「下拉还没关，背景自己在动」。
+    （不是「点选」那条路：点选会先关弹层，``showPopup`` 首句已把转场收掉。）
+
+    ⛔ 只用 ``QApplication.topLevelWidgets()`` —— 弹层是顶层窗，**不在父链上**，
+       遍历 parentWidget() 一定找不到。
+    ⛔⛔ **必须用 `WindowType_Mask` 精确比对，⛔ 不能写 ``flags & Popup``**：
+       Qt 的类型位是叠出来的 —— ``Popup=0x9``、``ToolTip=0xd``、``Tool=0xb``、
+       ``SplashScreen=0xf`` —— 它们**都含 0x08**，`& Qt.Popup` 对 tooltip 也返回
+       真（本项目 venv 实测 `Popup & ToolTip = True`）。写成按位与会让"鼠标悬停
+       出一个 tooltip"就把转场拦掉，而且完全不报错、只在悬停时偶发。
+       ⇒ 先 `& WindowType_Mask(0xff)` 剥掉 FramelessWindowHint 那类高位 hint，
+         再 ``== Popup``。本项目弹层 container 是
+         ``Popup | FramelessWindowHint | NoDropShadowWindowHint``，剥完正是 0x9。
+    ⛔ 尺寸过滤不能省：还有别的小气泡是纯 Popup。本项目下拉最小也有 100×30，
+       取 60×40 作下限。
+    ⛔ 必须 try/except RuntimeError：遍历期间弹层可能正好被删（C++ 侧已析构）。
+    """
+    app = QApplication.instance()
+    if app is None:
+        return False
+    for w in app.topLevelWidgets():
+        try:
+            flags = w.windowFlags()
+            kind = int(flags) & int(Qt.WindowType.WindowType_Mask)
+            if (kind == int(Qt.WindowType.Popup)
+                    and w.isVisible()
+                    and w.width() >= 60 and w.height() >= 40):
+                return True
+        except RuntimeError:
+            continue
+    return False
 
 
 class _NameDialog(QDialog):
@@ -1541,70 +1587,425 @@ class VehicleLibraryDialog(QDialog):
             "?scopes=repo&description=CQUFSAE-SerialAssistant-vehicles"))
 
 
-# ---------------------------------------------------------------- 选车号动画
-# 切车号 / 改模组数：数据一帧到位后，把「在线车辆库按钮行以下可见区」整片高斯模糊
-# 一下、再淡出露出新数据（观感与旧版一致）。实现极简：覆盖层盖住不透明清晰快照，
-# 模糊图在其上按 α 淡出；淡出期间**绝不重抓图**（旧版 resync 的 hide→grab→异步
-# update 有竞态窗口，是半透明多层残影的元凶）。连点靠统一 stop 互斥，不需要 seq。
-_VEH_SIGMA_MAX = 24.0         # 高斯强度（**物理**像素；在 1/8 图上按 σ/8 卷积）
-_VEH_FADE_MS = 650            # 淡出时长（ms）
-_VEH_BLUR_SIDE_CHARS = 0      # 糊层左右各外扩几个字符宽（盖过视口边缘、不留清晰窄缝）
+# ------------------------------------------------------------ 选车号切换转场
+# 用户第 12 次报障（2026-12-01）原话规格：
+#   「从一个车号切换到另一个车号的时候车辆数据需要改变，改变过程是**瞬间变化**的，
+#     没有别的什么额外过程；为了让这个变化过程不那么难看，我要用**高质量的高斯
+#     模糊动画淡入淡出**完整覆盖「从选到新车号 → 一瞬间 → 切换好数据」，动画时长
+#     可以稍长，控制在**一秒左右**。模糊范围是**从导入车辆、导出车辆、在线车库那
+#     一行以下**，左右要覆盖完字符且多出那么一点，又不超过设置界面的边框；高斯
+#     模糊的区域**四个角要有圆角**，但必须能够覆盖该区域的所有字符。」
+#
+# ⛔⛔⛔ 实现红线（12 次报障换来的）：
+#   1. **数据换在模糊峰值那一档**（2026-12-02 第 24 次报障②定案，用户原话：
+#      「是要淡入的时候还没有切换好数据，淡出的时候就要切换好了数据，
+#        高斯模糊是用来遮挡这个突变过程的」）。
+#      淡入段屏幕上是**旧数据**，峰值那一帧（r=24 最糊）`_veh_flush_pending()`
+#      一步落新数据，淡出段看到的就是新数据逐渐清晰。
+#      「电压/温度数据行数」那一行同理（第 25 次报障，2026-12-02）：也在峰值这
+#      一拍由数据落盘路径同步，不在 `_sync_vehicle_rows_impl` 里提前换。
+#      ⛔ 别改回"data 先落终态、再从 24 往下糊"（od202 及以前）：那样突变发生在
+#      半径还是 0 的第一帧，模糊一点遮挡作用都没起。
+#      ⛔ 但"中途被打断必须补落"不能丢：见 `_veh_stop()` 里的 `_veh_flush_pending()`。
+#   2. **只有一份内容**：模糊不是贴上去的第二张位图，而是 viewport 自己的
+#      `QGraphicsEffect`。`draw()` 里从 `sourcePixmap()` 取当前真实控件内容，
+#      圆角区内画模糊版、区外画清晰版 —— 任意时刻屏幕上都是同一份内容。
+#      ⛔ 绝不能恢复 `grab()` → pixmap → 不透明垫底 + α 淡出的覆盖层方案。
+#   3. **局部 + 圆角**：region 是 viewport 坐标系的圆角矩形，从「在线车库」行
+#      底边往下到滚动区底，左右取 viewport 全宽（覆盖所有字符 + 余量）。
+_VEH_SIGMA_MAX = 24.0          # 高斯峰值半径（逻辑像素）
+_VEH_FADE_MS = 1500            # 整段总时长：淡入 + 淡出
+_VEH_BLUR_STEPS = 30           # 30 档 × 50ms = 1500ms
+_VEH_BLUR_STEP_MS = _VEH_FADE_MS // _VEH_BLUR_STEPS
+
+# ⛔⛔⛔ **半径曲线 = 淡入爬升 → 峰值 → 淡出衰减**，不是一路衰减到底
+#   （2026-12-02 第 24 次报障，用户原话：
+#    「是要高斯模糊，包括淡入和淡出，一共1.5S，切换好的一瞬间开始淡入」）。
+#
+#   od202 及以前是 `24 → 0` **单调衰减** = 只有"淡出"，没有"淡入"：
+#   数据换好那一瞬间屏幕上就已经是最糊的，用户看到的是"先糊再慢慢清晰"。
+#   用户要的是：**切换好的一瞬间从清晰开始糊上去（淡入），糊到峰值再散开
+#   （淡出）**，两段合计 1.5 秒。
+#
+#   曲线（`_veh_sigma_at(step)`，0 ≤ step ≤ 30）：
+#
+#       step 0   r=0.0     ┐  ← 起点：屏幕上是**旧数据**，完全清晰
+#       step 1   r=1.8     │ 淡入：等差爬升（这 650ms 里数据没换）
+#       ...      ...       │ 0 → 24 用 13 档 = 650ms
+#       step 13  r=24.0    ┘ 峰值 ← **数据就在这一档换**（`_veh_flush_pending`）
+#       step 14  r=20.74   ┐  ← 从这里起屏幕上是**新数据**
+#       ...      ...       │ 淡出：等比衰减（沿用 od196 定案，每档 −13.6%）
+#       step 30  r=0.0     ┘ 24 → 0.35 → 0 用 17 档 = 850ms
+#
+#   ⛔ **淡入用等差、淡出用等比**，两者刻意不同：
+#     · 淡出的"观感强度"是相对的（24→22.8 肉眼看不出，1.2→0 是最猛的一下），
+#       必须等比才能让整段变化率恒定 —— 这是第 17 次报障「背景在抖动」的定案
+#       （见 `_VEH_SIGMA_DECAY`）。
+#     · 淡入正好相反：从 0 开始时，等比的"每档同比例"意味着 **0 永远是 0**
+#       （0 × k = 0），根本爬不起来。等差 0 → 1.846 → 3.69 … 每档 +1.85px，
+#       观感上是"一点点糊上去"，符合用户要的"淡入"。
+#   ⛔ 峰值必须落在 `_VEH_SIGMA_MAX`（24.0）：低于它用户会说"糊得不够"，
+#     高于它（>28）在 489px 宽的 viewport 上会把整行文字糊成色块。
+_VEH_FADE_IN_STEPS = 13        # 0 → 24 用 13 档（650ms）
+_VEH_PEAK_STEP = _VEH_FADE_IN_STEPS
+# ⛔⛔⛔ 半径必须按**等比**衰减，不能按等差（2026-12-01 第 17 次报障根治）。
+#
+#   原来写 `radius = MAX * (1 - step/steps)`（等差，24 → 22.8 → 21.6 …）。
+#   模糊的"观感强度"是**相对**的：24→22.8 只降 5%，肉眼看不出；1.2→0 降 100%，
+#   是整段里最猛的一下。真机逐帧量"锐度"（行方向梯度能量，R53/R60）：
+#       0~600ms   1.117 → 1.276   （变化 14%，几乎静止）
+#       600~1000ms 1.276 → 1.877  （变化 47%）
+#       最后一档  1.877 → 3.915  （**一步翻 2.1 倍**）
+#   也就是前面 700ms 几乎没动、最后 200ms 猛地清晰 —— 用户说的
+#   「切换车号的时候为什么背景在抖动」就是这段"憋着不动然后一抖"。
+#
+#   ✅ 改成等比：每档降同一个百分比（下方 DECAY≈0.864，每档 −13.6%），
+#      整段观感变化率恒定，收尾落在 0.35px（肉眼已是清晰）。
+#
+# ⛔⛔⛔ 最后一档必须把半径写成 **0.0**，而且 `_VehRegionBlur.draw()` 在半径
+#   进入「肉眼无感区」时就整幅直画（`< _VEH_SIGMA_INVISIBLE`）。
+#   第 18 次报障时这条还是 `<= 0.0`，只挡住了"拆 effect 那一拍"；
+#   第 21 次报障发现真正的裂缝在**跨渲染路径那一拍**，于是补了 α 混合带。
+#   完整推导见下面 `_VEH_SIGMA_FADE_TOP` 与 `draw()` 里的长注释。
+_VEH_SIGMA_FLOOR = 0.35        # 收尾半径：小到看不出糊（下一档直接归零）
+# 「肉眼已无模糊」的半径上界 = 快车道切换阈值。
+#
+# ⛔⛔⛔ 取 **1.6**，不是 1.0（2026-12-02 第 21 次报障定案，别改小）。
+#
+#   实测（`devtools/_probe_r79_sync_per_radius.py`，把 BitBlt 放进
+#   `draw()` 里同步抓，半径↔画面**逐档精确对齐**）：
+#
+#       r=1.5039  vs 上一档 max=  9   （平滑）
+#       r=1.2999  vs 上一档 **max=189 / 103476 px**   ← 整块重栅格化
+#       r=1.1235  vs 上一档 max= 19
+#       r=0.8394  vs 上一档 max= 36   （切进快车道，但幅度温和）
+#       r<=0.7255 vs 上一档 max=  0   （此后到拆 effect 全程 0）
+#
+#   ⇒ 项目里那次「闪」发生在 **1.504 → 1.300**。
+#
+#   为什么这里会是 1.5 而不是 1.0：纯 Qt 扫描（`_probe_r78_dpr_boundary.py`）
+#   在离屏画布上测到两个实现切换点 —— radius=1.0（max=204）与
+#   radius=1.6（max=32~34）—— 两者都**按设备像素**算。本项目 dpr=2.0，
+#   而真正跑到屏幕上那次是 1.504→1.300（逻辑），即设备像素 3.008→2.600；
+#   离屏测到的 1.6 在这个画布上对应逻辑 1.6、设备 3.2。两个浮点实现边界
+#   不完全重合，取 **1.6** 能同时盖住两边。
+#
+#   ⛔ 别为了"让模糊多留一会"把这个值调小：调到 1.0 就等于把那次
+#      max=189 的塌陷原样留下（已经试过，探针立刻复现）。
+#   ⛔ 也别调大到 >2.0：模糊会过早结束，用户要的是"一秒左右都能看到糊"。
+_VEH_SIGMA_INVISIBLE = 1.6
+# 模糊层 α 从 1 淡到 0 的**上沿**。`[INVISIBLE, FADE_TOP]` 就是混合带。
+#
+# ⛔⛔⛔ 为什么必须有这个混合带（2026-12-02 第 21 次报障的真正根治）：
+#
+#   前两轮（od199 的 `<=0.0`、本轮的 `<1.0`、`<1.6`）都是**改切换点的位置**，
+#   结果每次都只是把跳变挪一格，没有消除 —— R79 连测两遍，`max` 从 36 变成
+#   189、再从 189 挪到 222。原因很简单：**"切"这个动作本身就会跳**。
+#
+#   只要某一拍还在走「圆角内 super().draw()（离屏位图，灰度抗锯齿）+ 圆角外
+#   drawSource()（直画，次像素抗锯齿）」，而下一拍整块改成纯 drawSource，
+#   两者就必然差一整个抗锯齿体系。R80 逐档量化（BitBlt 抓真实窗口）：
+#
+#       r=1.5039   vs 终态 mean=3.5693  >8=88781  >32=60067   锐度比 0.724
+#       r=1.2999   vs 终态 mean=0.0000  >8=    0  >32=    0   锐度比 1.000
+#
+#   ⇒ 一拍之内「比终态软 28%、6 万个像素差 >32」直接归零。这就是用户的
+#      「最后一帧闪/跳」。
+#
+#   ✅ 根治办法：**不再切，改成淡**。
+#      `draw()` 现在先整幅 `drawSource()` 作清晰底，再把模糊层以 α 叠在圆角区
+#      内，α 随半径在混合带里线性从 1 降到 0。
+#
+#   ⛔⛔ 上沿为什么是 **4.0**、α 为什么走 **平方**（R82 实测标定，别凭感觉改）：
+#
+# 模糊层 α 从 1 淡到 0 的上沿。`[INVISIBLE, FADE_TOP]` 就是混合带。
+#
+# ⛔⛔⛔ 为什么必须有混合带（2026-12-02 第 21 次报障的真正根治）：
+#
+#   前三轮（od199 的 `<=0.0`、本轮的 `<1.0`、`<1.6`）改的都是**切换点位置**，
+#   每次都只是把跳变挪一格，没有消除。原因很简单：**"切"这个动作本身就会跳**。
+#
+#   只要某一拍还走「圆角内 super().draw() + 圆角外 drawSource()」，
+#   下一拍整块改成纯 drawSource，两者就必然差一整个渲染结果。
+#
+#   ✅ 根治办法：**不再切，改成淡**。`draw()` 先整幅 `drawSource()` 作清晰底，
+#      再把模糊层以 α 叠在圆角区内，α 随半径在混合带里线性降到 0。
+#
+# ⛔⛔ 上沿为什么是 **4.0**、α 为什么是**线性**（R83/R84 实测标定，别凭感觉改）：
+#
+#   R83 在同一真实 viewport、逐档强制 repaint 的同口径下，三种策略的
+#   整段最大相邻帧差：
+#
+#       策略 A0（od199，阈值 0.0）        最大 182 @ 1.7399→1.5039
+#       策略 A （阈值 1.6）               最大 212 @ 1.7399→1.5039
+#       策略 B （α 混合，线性 TOP=4）      最大  37 @ 3.6067→3.1174
+#
+#   ⛔⛔ A0 与 A 的突变**都在 1.7399→1.5039**，而 A0 全程两层叠画、
+#      一档都没切 —— 说明那一处是 **Qt 自己在切换内部实现**（R82 用
+#      `R82_FORCE_BLEND=1` 强制全程叠画也复现：max=123 / n=1142）。
+#      前几轮一直以为"我们的快车道切换"是元凶，方向错了。
+#      α 混合带的真正价值就是**在跨过这一处之前把模糊层淡到 0**，
+#      让 Qt 那次换实现发生在 α=0 的画面上 ⇒ 对它彻底免疫。
+#      实测收尾段 r≤1.5039 之后 15 档全部 **0 px**。
+#
+#   ⛔ 上沿不能太小：TOP=2.6 时混合带只有 3 档、每档 Δα≈0.27，
+#      实测残余 max=63（跳变被推到混合带内部）。TOP=3.0 是 51。
+#   ⛔ 也别太大：TOP≥7 时实测 32~35（只比 37 好一点点），但混合带伸到
+#      r≈7 那种"还明显发糊"的半径上，清晰底会从模糊层底下透出来形成
+#      「清晰字芯 + 模糊光晕」的重影 —— 那正是用户第 11 次报障的样子。
+#      取 4.0：混合带只覆盖 r∈[1.6, 4]（约最后 6 档），高半径侧 α 恒为 1，
+#      完全没有重影风险。
+#   ⛔⛔ α 必须**线性**（α = t）。R84 在同一窗口上穷举了 14 条候选曲线：
+#
+#          二选一 212 | 线性 37 | 平方 55 | 立方 75
+#          反比幂 k=2 53 | k=3 62 | k=4 68 | k=5 73 | k=6 83 | k=8 103
+#          线性 TOP=3 51 | TOP=4 37 | TOP=5.5 35 | TOP=7 32 | TOP=9 33
+#
+#      直觉上"Δα 应与 |模糊−清晰| 成反比、所以 α 该是高次/反比曲线"是**错的**
+#      —— 那是按单像素 channel 差推的，而人眼看到的是整块区域的边缘锐度。
+#      实测结论就是简单线性最好。
+_VEH_SIGMA_FADE_TOP = 4.0
 
 
-class _VehFade(QWidget):
-    """两层合成：底下铺**不透明**清晰快照，上面叠同块模糊图按 α 淡出。
+def _veh_fade_alpha(r: float) -> float:
+    """半径 → 模糊层不透明度。`[INVISIBLE, FADE_TOP]` 内**线性**衰减。
 
-    ⛔⛔ 绝不能用 ``WA_TranslucentBackground``：带半透明属性的子控件内容会被合成
-    两遍（正确位置 + 再偏移一个自身坐标），屏幕上一套模糊一套清晰 = 叠影。
+    ⛔ 必须线性：R84 在同一真实 viewport 上穷举 14 条候选曲线实测，
+      线性 37（最优）< 平方 55 < 立方 75 < 反比幂 53~103 < 二选一 212。
+      细节见 `_VEH_SIGMA_FADE_TOP` 上方那段注释。
+
+    抽成独立函数是为了能被 `devtools/_probe_r84_alpha_search.py` 整体替换，
+    在同一窗口上遍历候选曲线实测（改动这段逻辑请先重跑那个探针）。
+    """
+    if r >= _VEH_SIGMA_FADE_TOP:
+        return 1.0
+    if r <= _VEH_SIGMA_INVISIBLE:
+        return 0.0
+    return (r - _VEH_SIGMA_INVISIBLE) / (
+        _VEH_SIGMA_FADE_TOP - _VEH_SIGMA_INVISIBLE)
+_VEH_SIGMA_DECAY = ((_VEH_SIGMA_FLOOR / _VEH_SIGMA_MAX)
+                    ** (1.0 / max(1, _VEH_BLUR_STEPS - _VEH_PEAK_STEP - 1)))
+
+
+def _veh_sigma_at(step: int) -> float:
+    """第 `step` 档的高斯半径：**淡入（0→峰值）→ 淡出（峰值→0）**。
+
+    第 24 次报障用户原话：「是要高斯模糊，包括淡入和淡出，一共1.5S，
+    切换好的一瞬间开始淡入」。`step` 取 0…`_VEH_BLUR_STEPS`。
+
+        step 0                r = 0.0       ← 起点：完全清晰（这就是"淡入"的开头）
+        step 1 … 13           r = 0 → 24    等差爬升，13 档 × 50ms = 650ms
+        step 13（= PEAK）     r = 24.0      ← 峰值
+        step 14 … 29          r = 24 → 0.35 等比衰减，17 档 × 50ms = 850ms
+        step 30               r = 0.0       收尾（快车道，与无 effect 逐像素一致）
+
+    ⛔ 淡入必须等差、淡出必须等比，两者**刻意不同**（完整推导见 `_VEH_FADE_IN_STEPS`
+      上方那段）：等比从 0 出发永远停在 0，等差从 24 出发又会让"最后一下最猛"。
+
+    抽成独立函数是为了能被探针整体替换 / 逐档断言（`devtools/_probe_r108_*`）。
+    """
+    s = max(0, min(int(step), _VEH_BLUR_STEPS))
+    if s <= 0:
+        return 0.0
+    if s < _VEH_PEAK_STEP:
+        return _VEH_SIGMA_MAX * s / _VEH_PEAK_STEP
+    if s >= _VEH_BLUR_STEPS:
+        return 0.0
+    return _VEH_SIGMA_MAX * _VEH_SIGMA_DECAY ** (s - _VEH_PEAK_STEP)
+_VEH_CORNER = 14.0             # 圆角半径（逻辑像素，四角都要）
+# region 左右相对 viewport 的内缩量。**必须是 0**（2026-12-01 第十三轮定案）。
+#
+# ⛔⛔ 原来写 4.0，理由是"左右各留 4px 既不裁字也不贴边"——**这条理由是错的**。
+#    真机逐标签量墨迹（devtools/_probe_r37_blur_region.py，56 个标签）：
+#    「数据判读」「电压范围」「断线阈值」「温度范围」「历史采样间隔」「SOC」
+#    「材质效果」「开屏动画」「动画文件」「动画帧率」「显示补零」「接收区字体大小」
+#    …… 墨迹左缘**全部是 x=0**。region 从 x=4 起 ⇒ 每一行标签第一个字的左边
+#    都被剥出一条 4px 的**未模糊清晰竖条**，用户第 13 次报障原话
+#    「高斯模糊的范围也控制的不好」「不高斯模糊的地方就不要动」就是它：
+#    该糊的没糊到，那条边看着就像"没动过的地方"混在模糊区里。
+#
+#    左右贴满 viewport(0 .. vp.width()) 之后，字符一条不漏，且**不越面板边框**
+#    —— viewport 本身就在滚动区内壁，已经是边框之内。
+#    圆角不会因此切字：region 顶在「导入/导出/在线车库」行的底边(y=116)，
+#    圆角 14 只吃到 y=130，而 region 内第一个标签「数据判读」墨迹从 y=133
+#    才开始（探针实测），楔形完全落在行间空白里。
+_VEH_SIDE_INSET = 0.0
+
+
+def _veh_outer_path(painter, inner: QPainterPath) -> QPainterPath:
+    """「整个绘制目标 − 圆角矩形」= 圆角以外那一整片。
+
+    effect 的 `draw()` 里 painter 已经绑到一张比控件更大的离屏图上
+    （`device()` 实测 1066×1264，控件 viewport 是 489×528@dpr2 = 978×1056），
+    所以直接取 `device().rect()` 作外框最稳 —— 用控件尺寸当外框会漏掉
+    四周那圈 blur margin，那圈会露出上一层的残像。
+    """
+    outer = QPainterPath()
+    try:
+        rect = QRectF(painter.device().rect())
+    except RuntimeError:
+        rect = QRectF(0, 0, 4000, 4000)
+    outer.addRect(rect)
+    return outer.subtracted(inner)
+
+
+class _VehRegionBlur(QGraphicsBlurEffect):
+    """车号切换转场：viewport 的**局部圆角**高斯模糊，只有一份真实内容。
+
+    ⛔ 这是 `QGraphicsEffect`（绘制过滤器），不是覆盖层控件。Qt 每帧把 viewport
+    的真实内容交给父类渲染，本类在 `draw()` 里做一次合成：
+
+        整幅           → `drawSource()` 画清晰源图（Qt 自己定位，不透明）
+        圆角矩形内     → 再按 α 叠一层 `super().draw()` 的模糊源图
+
+    所以屏幕上任何时候都只有**一份内容**，不是两份不同内容按 α 交叉溶解
+    —— 物理上不可能出现重影/叠字。α 只作用于**同一份内容的模糊副本**，
+    且在混合带内随半径线性归零（见 `_VEH_SIGMA_FADE_TOP`）。
+
+    ⚠️ 历史上这里写过「⛔ 绝不碰 `painter.setOpacity()`」——**那条已作废**
+    （第 21 次报障）。
+
+    ⛔⛔ 清晰层**只能用 `drawSource()`**，不能用 `sourcePixmap()` + `drawPixmap(0,0)`：
+    后者拿不到 Qt 内部的 blur margin offset（实测 sigma 6→24 时偏 16→61 逻辑px），
+    会让内容在整个淡出过程中斜向滑动、并漏进控件右边的滚动条沟槽
+    （用户第 16 次报障截图右侧那串圆角残影）。
+    探针 `devtools/_probe_r47_offset_fix.py` 逐像素验证：修复后标记块零位移、
+    沟槽零越界、region 以上与无 effect 基准逐像素一致。
+
+    ⛔⛔⛔ **调用顺序 = 先 `super().draw()` 再 `drawSource()`**，别反
+    （2026-12-02 第 23 次报障「高斯模糊怎么没了」，R102~R106 定案）。
+    反过来会让 `super().draw()` 一个模糊像素都画不出来（实测变化 1630/805872 px，
+    只有零星重绘过的小控件被糊了一下），屏幕上就只剩清晰层 —— 见 `draw()` 里的长注释。
     """
 
-    def __init__(self, parent: QWidget) -> None:
+    def __init__(self, region: QRectF, corner: float = _VEH_CORNER,
+                 parent=None) -> None:
         super().__init__(parent)
-        self._base: QPixmap | None = None      # 清晰快照（不透明，垫底）
-        self._blur: QPixmap | None = None      # 同一块的模糊图（按 α 叠在上面）
-        self._alpha = 0.0
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
-        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.hide()
+        self.region = QRectF(region)
+        self.corner = float(corner)
+        self.setBlurHints(QGraphicsBlurEffect.BlurHint.QualityHint)
+        self.setBlurRadius(_VEH_SIGMA_MAX)
 
-    def show_frame(self, base, blur, rect: QRect, alpha: float) -> None:
-        try:
-            self._base = base
-            self._blur = blur
-            self._alpha = max(0.0, min(1.0, float(alpha)))
-            if self.geometry() != rect:
-                self.setGeometry(rect)
-            if not self.isVisible():
-                self.show()
-            self.raise_()
-            self.update()
-        except RuntimeError:              # 面板已关：静默收尾
-            self.clear()
-
-    def clear(self) -> None:
-        self._base = None
-        self._blur = None
-        self._alpha = 0.0
-        try:
-            self.hide()
-        except RuntimeError:
-            pass
-
-    def paintEvent(self, event) -> None:          # noqa: N802 (Qt 命名)
-        if self._base is None:
+    def draw(self, painter) -> None:
+        region = self.region
+        r = self.blurRadius()
+        # ⛔⛔⛔ 半径进入「肉眼无感区」就整幅直画（快车道）。
+        #
+        #   （2026-12-02 第 21 次报障「从源码上解决，还是没有一点变化」定案）
+        #
+        #   阈值取 `_VEH_SIGMA_INVISIBLE`（=1.6）而不是 0.0：
+        #
+        #   一、**Qt 侧**：`QGraphicsBlurEffect` 的 blurRadius < 1.0 时**完全不
+        #      产生模糊**（本机实测 0.97 / 0.90 / 0.72 / 0.542 / 0.35 / 0.10
+        #      六档画面彼此逐像素完全相同）。半径一进 <1.0，圆角内糊图与清晰
+        #      源图已经是同一张 —— 继续走叠画毫无收益。
+        #
+        #   二、**抗锯齿侧**：只要还走叠画，圆角 path 内那一层就来自
+        #      `super().draw()`，即**离屏位图**；离屏目标上的文字抗锯齿与直画
+        #      不是同一套（次像素 vs 灰度）。真机逐帧实测
+        #      （devtools/_probe_r74_locate_collapse.py）：
+        #        t=983ms  r=1.74  纯灰阶、略糊
+        #        t=1044ms r=1.50  **整块塌陷** max=189、79973 px 同时变
+        #      按 64 行条带求最佳补偿位移：恒为 (0,0)、残差比 1.00~1.30
+        #      ⇒ **不是位移，是重栅格化**。
+        #
+        #   ⛔⛔ 但光有这个"切"完全不够 —— 它只保证进了快车道之后不再跳，
+        #       **从上一档切进来的那一拍本身仍然是一次硬切**。R83 实测：
+        #       阈值 1.6 的纯二选一，最大相邻档差 **212**（@1.74→1.50）；
+        #       od199 的阈值 0.0 是 **182**（同在 1.74→1.50）；
+        #       而全混合（下面那段）是 **37**。
+        #       ⚠️ 注意 182 那次是**全程两层叠画、一档都没切**也一样有，
+        #       说明 1.74→1.50 那处是 **Qt 自己换内部实现**，不是我们的路径切换。
+        #       ⇒ 跨路径的硬边必须靠下面的 α 混合带摊薄，光调阈值治不好。
+        if r < _VEH_SIGMA_INVISIBLE:
+            self.drawSource(painter)
             return
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        painter.setCompositionMode(
-            QPainter.CompositionMode.CompositionMode_Source)
-        painter.drawPixmap(self.rect(), self._base)
-        if self._blur is not None and self._alpha > 0.0:
-            painter.setCompositionMode(
-                QPainter.CompositionMode.CompositionMode_SourceOver)
-            painter.setOpacity(self._alpha)
-            painter.drawPixmap(self.rect(), self._blur)
+        if not region.isValid() or region.isEmpty():
+            self.drawSource(painter)
+            return
+
+        # ⛔⛔⛔ 混合带：[INVISIBLE, FADE_TOP] 内把模糊层的 α 从 1 **线性**降到 0。
+        #
+        #   为什么不是"两层叠画 or 直画"二选一（2026-12-02 第 21 次报障定案）：
+        #   二选一必然在某个半径上发生**整块渲染结果切换**，跨路径那一拍
+        #   的像素差 ≈ 整个区域（R80 实测 6 万个像素差 >32，锐度一步跳 28%）。
+        #   换成 α 渐变后，同一档半径下输出是「清晰底 + α×模糊层」，
+        #   α 连续 → 输出对半径连续。
+        #
+        #   ⛔⛔ α 曲线必须**线性**（R84 实测穷举 14 条候选，别改成"更聪明"的曲线）：
+        #
+        #      二选一 212 | 线性 37(最优) | 平方 55 | 立方 75
+        #      反比幂 k=2 53 | k=3 62 | k=4 68 | k=5 73 | k=6 83 | k=8 103
+        #
+        #      直觉上"Δα 应与 |模糊−清晰| 成反比、所以 α 该走反比幂"是**错的**：
+        #      那是按单像素 channel 差推的，而人眼感知的是整块区域的边缘锐度。
+        #      形状（TOP=4.0, INV=1.6）：
+        #          r>=4.00 α=1.000   r=3.61 α=0.836   r=3.12 α=0.632
+        #          r=2.69 α=0.456    r=2.33 α=0.304   r=2.01 α=0.172
+        #          r=1.74 α=0.058    r<=1.6 α=0
+        #
+        # ⛔⛔⛔ **绘制顺序：模糊层必须最先，清晰层永远在后**（2026-12-02 第 23 次报障
+        #    「高斯模糊怎么没了」的根因，R102~R106 定案）。
+        #
+        #    od200 写的是「先 `drawSource()` 铺整幅清晰底，再在圆角内叠 α 模糊层」。
+        #    那条注释当时写的是「顺序不能反，`drawSource()` 不透明会把模糊层盖掉」。
+        #    **前半句对、后半句错** —— 真正的原因是**方向反了会双向失效**：
+        #
+        #      · 先 `drawSource()` 之后，`super().draw()`（QGraphicsBlurEffect）
+        #        **一个模糊像素都画不出来**。真机实测（R103，同半径 24、同现场）：
+        #            现行结构（drawSource → super）  变化 1630 / 805872 px  ⛔ 等于没糊
+        #            去掉 clipPath 同结构             变化 1630 px           ⛔ 不是裁切问题
+        #            只调 QGraphicsBlurEffect.draw() 变化 207053 px         ✅ 糊了
+        #            离屏 vp.grab() 同一 effect       锐度 1.23 vs 8.76      ✅ 糊了
+        #        也就是说**模糊层被前一次 drawSource 静默废掉**（不报错、不抛异常），
+        #        屏幕上只剩那张清晰底 ⇒ 用户看到的正是「高斯模糊没了」。R101 逐帧
+        #        抓整段 1.5 秒：半径 24→0 在正常降，但 screen 锐度比恒为 1.001。
+        #
+        #      · 反过来（super → drawSource）则**能盖上去**（R104-F：0px 变化 = 全盖）。
+        #        所以只要让压在上面的清晰层**带 α**，就得到
+        #            (1-α)·清晰 + α·模糊
+        #        这跟 od200 想要的「清晰底 + α 模糊层」数学上完全等价，但**画得出来**。
+        #        R106 实测 α 混合带（TOP=4.0, INV=1.6）逐档锐度：
+        #            r=24.0 a=1.000 锐度 7.05   r=6.0  a=1.000 锐度 7.67
+        #            r=3.61 a=0.837 锐度 9.57   r=2.01 a=0.171 锐度 15.69
+        #            r=1.74 a=0.058 锐度16.69   r<=1.6 a=0    锐度 17.16（清晰）
+        #        相邻档最大像素差 **39**（纯二选一 212、od199 阈值 0.0 是 182），
+        #        且 1.60→1.30 那一跳（纯二选一时 max=222 / 54774px）被摊成 **0**。
+        #
+        #    ⛔ 别把这三步换回「先清晰后模糊」：那会立刻退回"屏幕上完全没糊"。
+        #    ⛔ 也别删第 ③ 步（圆角外补清晰）：effect 会接管整个控件的绘制，
+        #       region 以外不补就是空白。
+        alpha = _veh_fade_alpha(r)
+
+        path = QPainterPath()
+        path.addRoundedRect(region, self.corner, self.corner)
+
+        # ① 模糊层（圆角内，不透明）：全段最先画，之后任何 drawSource 都不会废掉它。
+        painter.save()
+        try:
+            painter.setClipPath(path)
+            super().draw(painter)      # 父类自带 blur margin offset 校正
+        finally:
+            painter.restore()
+
+        # ② 半透明清晰层压在模糊上 ⇒ (1-alpha)·清晰 + alpha·模糊，alpha 连续。
+        #    alpha=1.0（远段）时这一层完全透明，等价于纯模糊。
+        if alpha < 1.0:
+            painter.save()
+            try:
+                painter.setClipPath(path)
+                painter.setOpacity(1.0 - alpha)
+                self.drawSource(painter)
+            finally:
+                painter.restore()
+
+        # ③ 圆角外补清晰：region 以外原本就没糊，但 effect 顶替了整个绘制。
+        painter.save()
+        try:
+            painter.setClipPath(_veh_outer_path(painter, path))
+            self.drawSource(painter)
+        finally:
+            painter.restore()
 
 
 class SettingsDialog(QDialog):
@@ -1632,10 +2033,14 @@ class SettingsDialog(QDialog):
         # 构造期的首次 _sync_vehicle_rows **不许**跑过渡动画（面板还没上屏，
         # 动画只会让打开面板那一瞬间的行数是"长到一半"的样子）。
         self._veh_allow = False
-        # 极简动画的三个实例字段：覆盖层 + 定时器各复用一个实例，不再每次新建。
-        self._veh_overlay: _VehFade | None = None
+        # 模糊过渡的四个实例字段：模糊器 + 定时器各复用一个实例，不再每次新建。
+        # (viewport, effect) 二元组；effect 由 Qt 接管所有权，别缓存裸 effect
+        self._veh_overlay: tuple | None = None
         self._veh_timer: QTimer | None = None
-        self._veh_alpha = 0.0
+        self._veh_step = 0
+        # 等到**模糊峰值**才落盘的数据（第 24 次报障②定案）：
+        # (cells, temps)，None = 没有待落数据。见 `_veh_start` 第 ①⑤ 步。
+        self._veh_pending: tuple[list[int], list[int]] | None = None
         # 标题栏主题跟着本次打开的方案走（跟随系统则当场解析），showEvent 里应用
         self._scheme = (detect_system_scheme() if theme_mode == "system"
                         else theme_mode)
@@ -1661,8 +2066,15 @@ class SettingsDialog(QDialog):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        # 视口透明由全局 QSS（QScrollArea > QWidget > QWidget）负责，这里只放内容
+        # ⛔⛔ objectName 是给 QSS 用的**不透明底**开关（见 ui_theme 里
+        #    `QScrollArea#settingsScroll` 那段长注释）。别顺手改名字：上面两条
+        #    全局规则把 QScrollArea 设成 transparent，而车号转场的
+        #    `_VehRegionBlur` 挂在 viewport 上，透明 viewport 被离屏渲染时
+        #    文字的抗锯齿会和直画不同 ⇒ 收尾那一拍整片跳、淡出期间区域上方
+        #    那条静止带也跟着变（用户第 20 次报障的两条症状）。
+        scroll.setObjectName("settingsScroll")
         body = QWidget()
+        body.setObjectName("settingsBody")
         body_layout = QVBoxLayout(body)
         # ⚠️ 右侧必须给滚动条留出空隙（12px）：widgetResizable 会把 body 拉到
         # 视口宽，字段（开关/下拉框）跟着拉伸到最右 —— 滑轨就贴着内容边缘画，
@@ -2161,8 +2573,8 @@ class SettingsDialog(QDialog):
         """
         hook = getattr(self, "_finish_hook", None)
         if hook is not None and self.isVisible():
-            # 收场：正在跑的"选车号过渡"必须先落到终态（停表 + 撤整片模糊覆盖层），
-            # 否则收场动画那 260ms 里会把模糊帧留在面板上。
+            # 收场：正在跑的"选车号过渡"必须先落到终态（停表 + 拆 effect），
+            # 否则收场动画里会把模糊帧留在面板上。
             self._veh_stop()
             hook(bool(result))
             return
@@ -2663,8 +3075,6 @@ class SettingsDialog(QDialog):
         share_row.addWidget(self.btn_vehicle_library)
         share_row.addStretch(1)
         # 单参 addRow：横跨两列（左边缘与本节其它行对齐）
-        # ⛔ 留引用：切换车号的局部高斯模糊以**这一行的底边**为起点（用户
-        #    2026-11-13「在线车库以下的地方全部高斯模糊」），见 _below_vehicle_rect。
         self._vehicle_share_field = self._row(share_row)
         form.addRow(self._vehicle_share_field)
 
@@ -2706,6 +3116,37 @@ class SettingsDialog(QDialog):
         names = customization.vehicle_names_in_season(season)
         current = customization.current_vehicle()
         combo = self.cmb_vehicle_number
+        # ⛔⛔⛔ 2026-12-01 第七轮（用户第 10 次报障「这个车号下拉动画就作成和
+        #    别的下拉动画一样的呗，**为什么要跳**」）：
+        #
+        #    **真凶是这里**，不是弹层补间。R23 逐拍量过：车号下拉的弹层轨迹
+        #    与普通下拉几乎重合（首次可见 167.7 vs 158.4ms、首帧高都是 15、
+        #    负增量都是 0、高度序列都 15→60 单调）—— 补间代码没有问题。
+        #
+        #    R30 又量了可编辑框的 `textChanged`，抓到真实现场：
+        #        _on_vehicle_picked(2) → textChanged = ['', '未选择', 'A08']
+        #        _on_vehicle_picked(0) → textChanged = ['', '未选择']
+        #    逐条拆开就是用户眼里的"跳两下"：
+        #        ① `combo.clear()`           → 编辑框瞬间**变空白**（第一跳）
+        #        ② `addItem("未选择")` 之后   → 被填成**未选择**（第二跳）
+        #        ③ `setCurrentIndex(target)`  → 才落到真正该显示的车号（第三跳）
+        #    其它下拉（波特率/编码/主题/材质）换值时**只改自己的索引**，
+        #    从不 clear+重建，所以永远只有"一次"变化 —— 这就是"和别的不一样"。
+        #
+        #    ✅ 修法：重建期间把编辑框的文本**先摘出来**，建完再一次性写回。
+        #       `setText()` 只在值真的变化时才发 textChanged，所以最终只会有
+        #       "旧值 → 新值" 一次可见变化，与普通下拉完全同构。
+        #    ⚠️ 不能改成"不重建"：赛季切换后条目集合真的变了，必须重建。
+        line = combo.lineEdit()
+        # ⛔⛔ 编辑框的信号**也必须一起挡**：
+        #    `combo.blockSignals(True)` 只挡 combo 自己的信号，
+        #    而 `combo.clear()` / `addItem()` 内部会直接改 lineEdit 的文本，
+        #    那一串 textChanged('')→textChanged('未选择') 照样发出来。
+        #    实测（改前的第一步尝试）：只挡 combo 时 textChanged 仍是
+        #    ["''", "'未选择'", "'A08'"] 三段 —— 用户看到的"跳"一点没少。
+        #    ⛔ 不能改用 `line.blockSignals(True)` 之后不管：这里必须**恢复原状态**，
+        #    否则编辑框从此不再响应（改名功能就废了）。
+        _line_block = line.blockSignals(True) if line is not None else False
         # ⛔ 保存并**恢复**原来的屏蔽状态（不是硬置 False）：外层 _on_vehicle_picked
         #    在整段同步期间把下拉信号挡住了，这里若硬置 False 会把外层的屏蔽提前解除，
         #    重建后这次 setCurrentIndex 立刻吐 currentIndexChanged → 自激 0↔5 反复。
@@ -2718,10 +3159,16 @@ class SettingsDialog(QDialog):
             combo.addItem(customization.split_vehicle(name)[1], name)
         index = combo.findData(current)
         combo.setCurrentIndex(index if index >= 0 else 0)
+        # 写回：`combo.clear()` 已经把编辑框清空，setCurrentIndex 之后这里
+        # **无条件**把目标文本写一次 —— 只在"不等于"时写会让用户看到框里空着。
+        # ⚠️ 此刻 lineEdit 的信号还挡着，所以这次 setText 对用户不可见地设置好了值，
+        #    恢复信号后 Qt 不会再补发一次 —— 屏幕上只有"旧值 → 新值"一步。
+        if line is not None:
+            line.setText(combo.currentText())
+            line.blockSignals(_line_block)
         combo.blockSignals(_prev_block)
         # ⛔ 可编辑下拉 setCurrentIndex/setEditText 之后光标停在**末尾**，条目比框宽
         #    时显示的是尾巴（实测「（未选择）」只剩「择）」）—— 和老坑同一条。
-        line = combo.lineEdit()
         if line is not None:
             line.setCursorPosition(0)
 
@@ -2771,9 +3218,12 @@ class SettingsDialog(QDialog):
         # 这一排没有行标签，永远在；显隐只由 _sync_grid_params_visibility 管
         self._vehicle_field.setVisible(True)
         self._sync_grid_params_visibility()
-        # 「电压/温度数据行数」是逐车的（用户 2026-11-13）：换车就换成这台车的值
-        self._sync_row_hint_widgets()
-
+        # 「电压/温度数据行数」是逐车的（用户 2026-11-13）：换车就换成这台车的值。
+        # ⛔ 第 25 次报障（2026-12-02）：这一行必须跟逐模组数据在**同一拍**切换，
+        #    不能在这里提前同步 —— 此刻 customization 已是新车状态，而数据还要等
+        #    模糊峰值才落盘，在这里同步会让行数比数据早 650ms 变成新车值。
+        #    改由数据落盘路径负责：峰值 / 三条直落分支（见 _veh_start）/ 下面
+        #    "结构没变"的 else 分支。
         spin = self.spin_vehicle_modules
         spin.blockSignals(True)
         # 没选车时这颗框**绑旧的 module_count**（老用户在同一位置看到同一个数，
@@ -2794,6 +3244,12 @@ class SettingsDialog(QDialog):
             # 和滚动条夹位都变了，不推到终态就会留旧一帧行 = "显示行数没跟数据动"。
             # ⛔ 绝不许用 setUpdatesEnabled(False) 包住落位：半透明 top-level 面板
             #    关更新期间背板整块变透明（桌面壁纸），repaint() 补不回来。
+            # 结构没变 = 没有数据突变要遮，row hints 这一行当场同步即可；但若
+            # 恰好有转场在跑（pending 未落 / overlay 还在），仍要等峰值那条路径，
+            # 避免在模糊中途提前变成新车值。
+            if (self._veh_overlay is None
+                    and getattr(self, "_veh_pending", None) is None):
+                self._sync_row_hint_widgets()
             body = self.form.parentWidget()
             if body is not None:
                 self._veh_settle_layout(body)
@@ -2807,6 +3263,15 @@ class SettingsDialog(QDialog):
         时，主窗口走的就是旧的三件套，那面板也得把旧的三件套露出来，否则用户
         面对一个"选了车、却没有任何参数能调"的面板。
         ⚠️ 显隐要**连着行标签一起**设：只藏字段会在表单里留一个孤零零的文字。
+
+        2026-12-01（用户「设置面板里叠字/残影」的真根因）：**两步都必须做**。
+        ``widget.setVisible`` 只把控件藏起来，``QFormLayout`` 那一行的高度仍然
+        占着（实测三行合计 118px 空白缝）—— 面板上看着就是"旧参数没了、但留下
+        三条空行"，滚动条位置与后续行全部错位，重绘时上一条内容的残影正好落在
+        这条缝里 = 用户说的"叠字"。``QFormLayout.setRowVisible`` 才是真正把行
+        收起（行高归零、后续行上移）。
+        ⛔ 不能只留 setRowVisible：一旦 Qt 版本不支持（try 失败）它会退回
+        ``widget.setVisible``，那时第一步已经把控件藏好了，兜底才对得上。
         """
         legacy_on = customization.active_profile() is None
         for key in self._LEGACY_GRID_KEYS:
@@ -2814,6 +3279,11 @@ class SettingsDialog(QDialog):
             if pair is not None:
                 for widget in pair:
                     widget.setVisible(legacy_on)
+                # 第二步：连**行**一起收起。锚点取真控件（pair[1]），
+                # 它才是 form.addRow(label, field) 挂在字段列上的那一个；
+                # pair[0] 是标签（老布局里可能是游离占位标签，取不到行）。
+                anchor = pair[1] if pair[1] is not None else pair[0]
+                self._set_form_row_visible(anchor, legacy_on)
 
     def _set_form_row_visible(self, widget: QWidget, visible: bool) -> None:
         """按控件把**整行**（标签 + 字段）一起显隐。
@@ -2969,15 +3439,22 @@ class SettingsDialog(QDialog):
         lay.setSpacing(6)
         lay.addWidget(prefix_label)
         lay.addWidget(box)
-        lay.addStretch(1)
+        # ⛔⛔ 2026-12-01 第二轮：**删掉行尾的 addStretch(1)**。
+        #    这枚 stretch 让"组"永远比内容宽，多出来的宽度全落在框的**右边**，
+        #    于是右组里的「温度采集个数」框永远贴不到字段区右缘（实测组
+        #    198..334，内容只到 334-2，组把余量留在了自己尾巴上）。
+        #    去掉后组的 sizeHint == 内容宽，组宽由内容决定：
+        #    左组紧贴字段区左边、右组紧贴右边（配合 _rebuild_module_rows
+        #    删掉行尾 stretch）。
+        #    ⚠️ 小标签的 setMinimumWidth 仍然钉着，不会被压缩。
         return holder
 
     def _rebuild_module_rows(self, cells: list[int],
                              temps: list[int]) -> None:
         """重建「模组 1..N」逐行控件（每行：电芯个数 + 温度采集个数）。
 
-        ⛔ 只在过渡的落位阶段里调用（`_veh_start` ① / 未选车路径），调用时屏幕上
-        要么盖着不透明快照、要么根本还没上屏 —— 中途不重建，避免用户看到行数跳变。
+        只在数据落位时调用（切车号 / 改模组个数 / 未选车路径）；行数没变时
+        `_veh_apply_rows` 会走原地改值，不重建。
         """
         while self._module_rows:
             self._module_rows.pop()
@@ -3000,24 +3477,67 @@ class SettingsDialog(QDialog):
                 lambda number, i=index: self._on_module_value(i, True, number))
 
             row = QHBoxLayout()
-            row.setSpacing(14)
+            # ⛔⛔⛔ 2026-12-01 第六轮（用户第二次说「还是不均匀」，
+            #        原话：「module、电芯个数、温度采集个数之间的距离要均匀」）：
+            #
+            #    **上一轮我理解错了**。上一轮把「均匀」读成"中间两处相等 +
+            #    右边只留一点边"，于是做成 gap1=gap2=84 / gap3=**8**。
+            #    R18 实测把三个数字摆出来：
+            #        gap_mod  （Module 标签右缘 → 电芯个数小标签左缘）= 84
+            #        gap_mid  （电芯个数框右缘 → 温度采集个数小标签左缘）= 84
+            #        gap_right（温度采集个数框右缘 → 字段区右界）        = **8**
+            #    极差 76px —— 右边那条缝几乎没有，左边两条各 84，一眼就不匀。
+            #    用户要的是**三处一样宽**，包括最右边那条。
+            #
+            #    ✅ 正解：**三枚 stretch，按"补偿 QFormLayout 的 10px 列间距"配权**。
+            #
+            #    几何：字段区宽 410，左组 108，右组 136，剩 166 分给三处缝。
+            #    但 gap_mod 里**天然包含 10px**（QFormLayout 的 horizontalSpacing，
+            #    标签列↔字段列，全表统一、改不了），而 gap_mid / gap_right 不含。
+            #    若三枚等权（各 49:49:49）会得
+            #        10+49=59 / 49 / 49  → 又差 10px
+            #    所以行首那枚要**少 10 份**：
+            #        (g−10) + g + g = 166  →  g ≈ 59
+            #        → 权重 49 : 59 : 59  ⇒ 实测 59 / 58 / 58（差 1px，肉眼不可分）
+            #
+            #    ⛔ spacing 必须 **0**：留着 spacing 会往每条缝里再各加一份，
+            #       权重算好的比例立刻失效（上一轮 spacing=10 时 gap1=84/gap2=84
+            #       就是因为这两条缝里各塞了一个 spacing，而 gap3 里一个都没塞）。
+            #    ⛔ 别退回 `addSpacing(固定值)` 固定右边距 ——
+            #       固定值永远追不上另外两条随面板宽度变化的缝。
+            row.setSpacing(0)
+            row.addStretch(_ROW_GAP_WEIGHT - _MERGE_GAP)   # 49 = 59 − 10（补列间距）
             row.addWidget(field_cells)
-            # 用户 2026-12-01（截图 3）：两组**均匀排列**，中间的空白与行尾空白
-            # 相等。换成等权 stretch（与末尾那枚同权），不再是固定 28px。
-            # ⛔ 标签文案 / MODULE_INPUT_W=44 / 逐车语义都不动；"两组"的读法
-            #    现在靠等间距而非固定间距体现。
-            row.addStretch(1)
+            row.addStretch(_ROW_GAP_WEIGHT)                # 59
             row.addWidget(field_temps)
-            row.addStretch(1)
+            row.addStretch(_ROW_GAP_WEIGHT)                # 59
             label = self._label(f"Module {index + 1}")
+            # ⛔⛔ 2026-12-01 第十一轮（用户第 11 次报障，原话「还是不均匀，
+            #    右边那列不够靠右」+ 截图）：**只把 Module 这几枚标签右对齐**。
+            #
+            #    为什么全表左对齐在这里必然坏掉：标签列宽由全表最长的
+            #    「SOC 四状态 EKF」(119px) 决定 = 122px，而「Module 1」只有
+            #    68px —— 文字右缘后面还留着 54px 死区。用户眼睛量的"缝隙"
+            #    是**文字右缘 → 小标签左缘**，不是控件框到框：
+            #        真机 476 宽实测   93 / 29 / 24      （第一处约 3 倍）
+            #    把这三处强行配成等权 stretch 没用 —— 那 54px 是标签列固有
+            #    的，不在 stretch 的分配池里。
+            #
+            #    ✅ 文字右缘贴列右缘后，死区归零，三处缝才在同一口径上：
+            #        右对齐后实测      25 / 19 / 18
+            #    ⚠️ 只动这几枚，其余行标签仍左对齐（用户第八轮定的
+            #       「文字要左边对齐」不推翻）。`right_align_exception` 是
+            #       项目已有的例外机制，见 _equalize_label_widths。
+            label.setProperty("right_align_exception", True)
+            label.setAlignment(Qt.AlignmentFlag.AlignRight
+                               | Qt.AlignmentFlag.AlignVCenter)
             field = self._row(row)
             self.form.insertRow(self._module_row_base + index, label, field)
             # ⛔⛔ 必须**当场 show()**：新建的控件默认是 hidden，而
             #    ``QWidgetItem::isEmpty()`` 对隐藏控件返回 true —— 布局会把这 5 行
             #    当成不存在**压成 0 高**，等事件循环里的 show 落地才长出来。
-            #    于是 ``_veh_start`` 抓图时主题还在旧位置，抓完才往下挪 5×46=230px，
-            #    淡出全程又是两套行错位（`_check/_probe_lag.py` 量到 delta=+230）。
-            #    显式 show 之后布局当场就按真实行高排，抓图即终态。
+            #    那样用户在切车号的那一帧会先看到旧行数、再看到新行数往下长，
+            #    正是"跳变"的观感。显式 show 之后布局当场按真实行高排。
             label.show()
             field.show()
             self._module_rows.append((label, field))
@@ -3026,75 +3546,11 @@ class SettingsDialog(QDialog):
         self._shown_cells = list(cells)
         self._shown_temps = list(temps)
 
-    def _below_vehicle_rect(self) -> QRect:
-        """「在线车辆库」按钮行以下 → 「取消/确定」按钮栏以上的可见整块。
-
-        ⛔ 返回**面板（self）坐标**。抓图 ``self.grab(rect)`` 与覆盖层
-        ``setGeometry(rect)`` 用同一个 rect，全程一根坐标系。
-        ⛔ 千万别改成 ``body.mapTo(self, ...)``：body 是 QScrollArea 的内容控件，
-        滚动后带偏移（实测差 252px），会把糊层整体下移、直接盖住「确定」按钮。
-        """
-        sa = self.findChild(QScrollArea)
-        vp = sa.viewport() if sa is not None else None
-        if vp is None:
-            return QRect()
-        # 构造期 / 旧布局可能还没有这一行：退回选车行，保证不抛异常。
-        anchor = getattr(self, "_vehicle_share_field", None)
-        if anchor is None:
-            anchor = self._vehicle_field
-        try:
-            share_bottom = anchor.mapTo(
-                self, QPoint(0, anchor.height())).y()
-            vp_top_left = vp.mapTo(self, QPoint(0, 0))
-            vp_bottom = vp.mapTo(self, QPoint(0, vp.height())).y()
-            left = vp_top_left.x()
-            right = vp.mapTo(self, QPoint(vp.width(), 0)).x()
-        except RuntimeError:
-            return QRect()
-        top = max(share_bottom, vp_top_left.y())
-        bottom = vp_bottom
-        root = self.layout()
-        if root is not None and root.count() > 0:
-            item = root.itemAt(root.count() - 1)
-            bar = item.geometry() if item is not None else None
-            if bar is not None and not bar.isEmpty():
-                bottom = min(bottom, bar.top())
-        if bottom <= top or right <= left:
-            return QRect()
-        # 2026-11-19：左右各外扩几个字符宽（用户点名"高斯模糊边界左右各扩展几个
-        # 字符长度"）—— 让糊层盖过视口边缘的控件，避免边界处留一条清晰窄缝。
-        # 用等宽数字 advance 当字符宽口径（与网格对齐同一套字体），夹在面板内。
-        try:
-            char_w = QFontMetrics(self.font()).horizontalAdvance("0")
-        except RuntimeError:
-            char_w = 0
-        side = int(char_w) * _VEH_BLUR_SIDE_CHARS if char_w > 0 else 0
-        left = max(0, left - side)
-        right = min(float(self.width()), right + side)
-        return QRect(int(left), int(top), int(right - left), int(bottom - top))
-
-    def _veh_blur_pixmap(self, pix: "QPixmap | None") -> "QPixmap | None":
-        """车号过渡的毛玻璃：复用 ``ui_perf_mode._blur_pixmap``（全项目唯一一份）。
-
-        ⛔ 这里**不再自己写**降采样 + 卷积（2026-11-13 曾有两份实现，参数一改
-        就分叉，两边糊出来的东西不一样）。``0.82`` 是去饱和系数：让糊层像毛玻璃
-        而不是灰蒙蒙一片；⛔ 不提亮（提亮会让糊区变成一块发白的矩形）。
-        """
-        if pix is None or pix.isNull():
-            return None
-        try:
-            from ui_perf_mode import _blur_pixmap
-
-            out = _blur_pixmap(pix, _VEH_SIGMA_MAX, desaturate=0.82)
-            if out is None or out.isNull():
-                return None
-            # ⚠️ PySide6 的 QPixmap 只有 setDevicePixelRatio（无 F 版本），
-            #    写 setDevicePixelRatioF 会 AttributeError → 整段模糊静默失效。
-            out.setDevicePixelRatio(pix.devicePixelRatioF() or 1.0)
-            return out
-        except Exception as exc:      # noqa: BLE001 - 降级必须留痕，不能静默
-            app_log.warning(f"车号过渡高斯模糊降级：{exc!r}")
-            return None
+    # 2026-12-01 第十一轮：`_below_vehicle_rect()` 已整段删除。
+    # 它是**位图覆盖层**专用的 —— 算「面板坐标里那块要盖住的区域」给
+    # `self.grab(rect)` + 覆盖层 `setGeometry(rect)` 共用。现在模糊是
+    # `viewport.setGraphicsEffect(QGraphicsBlurEffect)`，作用域就是 viewport
+    # 自身，不再需要任何手算 rect。⛔ 别恢复。
 
     def _update_module_row_values(self, cells: list[int], temps: list[int]) -> None:
         """行数不变时**原地**改两列数字（不重建控件 → 布局不抖）。
@@ -3117,16 +3573,15 @@ class SettingsDialog(QDialog):
         self._shown_cells = [int(v) for v in cells]
         self._shown_temps = [int(v) for v in temps]
 
-    # ------------------------------------------------ 选车号过渡（一次局部高斯模糊）
-    # 顺序见 `_veh_start`：先落新数据 → 同步落位 → 抓终态图 + 高斯模糊 →
-    # α=1 盖上 → 单段定时器淡 α 1→0 → `_veh_stop()` 清场。覆盖层挂面板（self）。
+    # -------------------------------------------- 选车号过渡（viewport 高斯模糊）
+    # 顺序见 `_veh_start`：落新数据 → 同步落位 → 给 viewport 挂 QGraphicsBlurEffect
+    # → 分档把半径 24 降到 0 → 拆 effect 恢复直画。全程只有一份真实内容。
 
     def _veh_apply_rows(self, cells: list[int], temps: list[int]) -> None:
         """把逐模组行换成新数据：**行数没变就原地改值**，变了才重建控件。
 
         为什么要分两条路：重建会删掉正在编辑的输入框（丢焦点、整张表单重排
-        一次），行数没变时纯属白干。两条路都只在糊层底下跑，屏幕上看不见过程
-        （见 _veh_start）。
+        一次），行数没变时纯属白干。
         """
         same = (len(cells) == len(self._module_rows)
                 and len(temps) == len(self._module_rows))
@@ -3138,15 +3593,13 @@ class SettingsDialog(QDialog):
     def _veh_settle_layout(self, body) -> None:
         """把「表单 → 滚动内容 → 滚动条」**同步**推到终态（全程不进事件循环）。
 
-        ⛔⛔ 抓图前必须调，否则抓的是"上一拍"的几何：`_rebuild_module_rows` 增删行、
-        `_sync_grid_params_visibility` 显隐旧三件套之后，`QScrollArea` 只会在**事件循环**
-        里按新 `sizeHint()` 重设内容控件尺寸、再把滚动条 range 与**夹位**算一遍。实测
-        （`_check/_probe_lag.py`）：主题行 at_grab=255 / settled=485 → **抓早了 230px**；
-        滚到底再切车号那一档差 92px（滚动条 2007 夹到 1915）。糊层比真实行高出一截，
-        淡出全程就是「模糊的旧位置 + 清晰的新位置」两套叠着 = 用户说的"错位/重影"。
+        为什么还要它：`_rebuild_module_rows` 增删行、`_sync_grid_params_visibility`
+        显隐旧三件套之后，`QScrollArea` 只会在**事件循环**里按新 `sizeHint()` 重设
+        内容控件尺寸、再把滚动条 range 与夹位算一遍。不同步落位，用户在切车号
+        那一帧会看到行先出现在旧位置、再跳到新位置。
 
-        只调 `form.activate()` **不够**：form 只重排自己，内容控件尺寸和滚动条不归它管。
-        ⛔ 也别改成「抓完图再 processEvents()」：那会让新内容先裸奔一帧（闪）。
+        只调 `form.activate()` **不够**：form 只重排自己，内容控件尺寸和滚动条
+        不归它管。两遍循环是为了让滚动条出现/消失带来的宽度变化也落稳。
         """
         form = self.form
         sa = self.findChild(QScrollArea)
@@ -3177,16 +3630,15 @@ class SettingsDialog(QDialog):
             vp.update()
 
     def _veh_ensure_updates(self) -> None:
-        """贴糊层之前确认**控件更新是开着的**。
+        """起过渡之前确认**控件更新是开着的**。
 
-        ⛔ 为什么要有这一条：`show_frame()` 结尾是 `self.update()`、
-        `_veh_start` 收尾是 `self.repaint()` —— 两者在 `WA_UpdatesDisabled`
-        状态下**都会被静默丢弃**。一旦被丢弃，覆盖层的后备存储会继续显示
-        **上一段的旧位图**：屏幕上还是旧行数，而所有 `grab()` 出来的都是新行数
-        （grab 从控件树重新渲染，看不到陈旧表面）—— 正是用户第 6 次报障那句
-        「你测试的效果和交付的效果不一样」。
+        ⛔ 为什么还要这一条（第七轮换成 `QGraphicsBlurEffect` 之后仍然需要）：
+        `setGraphicsEffect()` 本身会强制重绘，但 `_veh_start` 后面紧跟的
+        `vp.repaint()` 在 `WA_UpdatesDisabled` 状态下是**静默丢弃**的 ——
+        于是"糊上"那一帧不会立刻出现，要等事件循环里某次偶然更新，
+        中间就闪一帧完全清晰的新内容。
 
-        正常情况下这里是空操作；只在有人误开更新开关时救一次。
+        ⛔ 这条守卫别顺手删：它防的就是上面那个"闪一帧清晰内容"。
         """
         try:
             if not self.updatesEnabled():
@@ -3194,117 +3646,363 @@ class SettingsDialog(QDialog):
         except RuntimeError:
             pass
 
-    def _veh_start(self, cells: list[int], temps: list[int]) -> None:
-        """切车号 / 改模组数：数据一帧到位 → 整片高斯模糊一下 → 淡出露新数据。
+    def _veh_effect_region(self, vp) -> QRectF:
+        """算圆角模糊区，**viewport 坐标系**（effect 的 draw() 用的就是它）。
 
-        连点互斥靠开头统一 `_veh_stop()`（停表 + 撤覆盖层），不需要 seq 代数守卫；
-        淡出期间只改覆盖层 α，**绝不重抓图**（旧版 resync 竞态 = 叠影元凶）。
+        规格：从「导入/导出/在线车库」那一行**以下**到滚动区底；左右**贴满**
+        viewport（= 覆盖全部字符且不越面板边框，见 `_VEH_SIDE_INSET` 的注释）。
+
+        ⛔ 不要再左右内缩：真机 56 个标签的墨迹左缘全是 x=0，内缩 4px 就会在
+           每一行标签第一个字左边留一条未模糊的清晰竖条（第 13 次报障）。
+        实测（R37 探针，463 宽 viewport）：region=(0,116,463,244)，
+        圆角 14 止于 y=130，第一个标签墨迹从 y=133 起 ⇒ 楔形不碰字符。
+
+        ⛔ 顶部用 `_vehicle_share_field` 的底边（不是 body/表单坐标）：它和
+        viewport 都在滚动区里，mapTo(vp) 天然同坐标系，不受滚动偏移影响。
+        """
+        anchor = getattr(self, "_vehicle_share_field", None)
+        if anchor is None:
+            anchor = getattr(self, "_vehicle_field", None)
+        try:
+            top = anchor.mapTo(vp, QPoint(0, anchor.height())).y()
+        except (RuntimeError, AttributeError):
+            top = 0
+        top = max(0.0, float(top))
+        left = _VEH_SIDE_INSET
+        right = float(vp.width()) - _VEH_SIDE_INSET
+        bottom = float(vp.height())
+        if right <= left or bottom <= top:
+            return QRectF()
+        return QRectF(left, top, right - left, bottom - top)
+
+    def _veh_start(self, cells: list[int], temps: list[int]) -> None:
+        """切车号 / 改模组数：**旧数据先糊上去 → 峰值换数据 → 新数据散开**。
+
+        用户第 24 次报障②规格（原话，决定性）：
+        「**是要淡入的时候还没有切换好数据，淡出的时候就要切换好了数据，
+          高斯模糊是用来遮挡这个突变过程的**」
+
+        这条把整个流程的方向定死了 —— 模糊的唯一目的是**遮住数据突变那一帧**，
+        所以数据必须换在**最糊的那一刻**，而不是动画开头：
+
+            ① 屏幕保持**旧数据**不动；给 viewport 挂 `_VehRegionBlur`，radius=0。
+            ② 淡入：0 → 24（`_VEH_FADE_IN_STEPS`=13 档，650ms）。
+               这 650ms 里行里显示的还是**旧车号的值**（用户要的"还没切换好数据"）。
+            ③ **峰值档**（`_veh_step == _VEH_PEAK_STEP`，r=24）：此刻整片最糊，
+               在 `_veh_blur_tick()` 里把 pending 数据 `_veh_apply_rows` +
+               `_veh_settle_layout` 一步落终态 —— 突变被最大模糊完全盖住。
+               「电压/温度数据行数」那一行也在这同一拍同步（第 25 次报障），
+               不提前换；三条直落分支则当场同步（无模糊可遮）。
+            ④ 淡出：24 → 0（17 档，850ms），这期间屏幕上是**新数据**逐渐清晰
+               （用户要的"淡出的时候就要切换好了数据"）。
+            ⑤ radius=0 → `setGraphicsEffect(None)` 真拆，恢复直画。
+
+        ⛔⛔ **绝对不能退回"数据先落终态再挂 effect"**（od202 及以前）：那样数据
+        突变发生在**第一帧**，而第一帧半径还是 0（完全清晰）—— 模糊一点遮挡作用
+        都没起，随后 1.5 秒只是在糊一份早就换好的新数据。用户看到的正是
+        「换的那一下闪一下，然后才开始糊」。
+
+        ⛔ **数据必须仍然落得下去**：中途被打断（开下拉 / 关面板 / 连点）时
+        `_veh_stop()` 会把 `_veh_pending` 补 apply 掉（见那里的注释），
+        否则用户选的车型不生效。
+
+        ⛔ 动画期间只有一份真实内容（effect 绘制过滤器），不可能叠影。
         """
         self._veh_ensure_updates()
-        # 先停掉在途淡出 + 撤旧覆盖层：连点车号天然互斥。
-        self._veh_stop()
+        # ⛔⛔ **面板不可见就别指望这段淡入**（第 24 次报障②的连带守卫）。
+        #    数据现在要等到峰值档才落（`_veh_step == _VEH_PEAK_STEP`，650ms 之后），
+        #    而峰值档靠 QTimer 推进 —— 面板没上屏 / 没有事件循环在转时，
+        #    这个定时器永远不会开火，数据就永远停在旧值。
+        #    · 构造函数里（`_veh_allow=False`）本来就直落；
+        #    · 自测里 `SettingsDialog(...)` 构造完不出事件循环 —— 必须直落，
+        #      否则 `len(_dlg._module_rows)` 当场为 0（selftest 会挂）；
+        #    · 真实场景里面板已经 hide（收场动画还在跑）时同理，用户看不到动画，
+        #      却可能下一秒就退出程序 —— 数据必须已经落盘。
+        if not self.isVisible():
+            # 直落路径：没有模糊遮挡，row hints 这一行跟数据同一拍切换。
+            self._sync_row_hint_widgets()
+            self._veh_apply_rows(cells, temps)
+            return
+        # 连点合并：上一段转场还在**淡入**（没到峰值 ⇒ 数据还没换）时又来一条
+        #    新请求，只把待落数据换成最新那条，让当前这段淡入继续跑到峰值再换。
+        #    ⛔ 别在这里 `_veh_stop()` 重开一段：那会先把上一轮的 pending 落掉
+        #        （数据当场突变，此刻半径才爬到一半），再回到 radius 0 重来 ——
+        #        屏幕上就是"闪一下中间那个车号、再糊一遍"。
+        #    （`showPopup()` → `_cancel_vehicle_transition()` → `_veh_stop()` 会把
+        #      overlay 拆掉，所以"弹层开着"时这里进不来。）
+        if (self._veh_overlay is not None and self._veh_allow
+                and self._veh_step < _VEH_PEAK_STEP):
+            self._veh_pending = (list(cells), list(temps))
+            return
+        # ② 已过峰值（数据已换成**另一台车**）：不能合并进当前 pending（它已空），
+        #    也不能只在模糊里换 —— 那会在半糊状态下二次突变。老实拆掉重来一段：
+        #    `_veh_stop()` 会刷屏（此刻半径还不小，会看到一下跳），但这是"连续
+        #    切两台车"这种极端操作，宁可跳一次也不要把两台车的数据混着显示。
+        self._veh_stop(repaint=False)          # 连点互斥（会先把上一轮的 pending 落掉）
+        # ⛔ 只 apply 不糊的三条退出路径（都必须在挂 effect 之前）：
+        #   ① 没有 body / 面板处于"不许动"状态；
+        #   ② 用户关掉了动画；
+        #   ③ **有下拉弹层正开着**（第 18 次报障：「动画运行的时候背景还有残留动画」）。
         body = self.form.parentWidget()
         if body is None or not self._veh_allow:
+            # 直落路径：row hints 这一行跟数据同一拍切换（第 25 次报障）。
+            self._sync_row_hint_widgets()
             self._veh_apply_rows(cells, temps)
             return
         from ui_anim import animations_enabled
-        if not animations_enabled():
+        if not animations_enabled() or _popup_open():
+            # ③ 这一条别删：车号弹层是**独立顶层窗**，弹层开着的这一秒里背景还在
+            #   模糊淡出，用户看到的就是"下拉动画运行的时候背景有残留动画"。
+            #   触发路径不是"点选"（那会先关弹层），而是**弹层里点 × 删车 /
+            #   改模组数 / 档案重建**——这些都会在弹层仍然开着的时候调到这里。
+            #   没有过渡 ⇒ 数据只能立刻落终态，不需要糊。
+            #   直落路径：row hints 这一行跟数据同一拍切换（第 25 次报障）。
+            self._sync_row_hint_widgets()
             self._veh_apply_rows(cells, temps)
+            self._veh_repaint_all()
             return
 
-        # ① 先落新数据 + 同步几何（全在事件循环外，此刻屏幕还看不见）。
-        self._veh_apply_rows(cells, temps)
+        # ① 数据**先不落**：暂存到 `_veh_pending`，屏幕保持旧数据开始淡入。
+        #    （od202 及以前这里是 `self._veh_apply_rows(cells, temps)` —— 正是
+        #      用户指出的方向错误：突变暴露在半径还是 0 的第一帧。）
+        self._veh_pending = (list(cells), list(temps))
+
+        # ② 找 viewport 并挂局部圆角模糊（起始半径 0 = 完全清晰）
         try:
-            self.form.activate()
-            bl = body.layout()
-            if bl is not None:
-                bl.activate()
+            sa = self.findChild(QScrollArea)
+            vp = sa.viewport() if sa is not None else None
+        except RuntimeError:
+            vp = None
+        if vp is None:
+            self._veh_flush_pending()
+            self._veh_repaint_all()
+            return
+        region = self._veh_effect_region(vp)
+        if region.isEmpty():
+            self._veh_flush_pending()
+            self._veh_repaint_all()
+            return
+        try:
+            eff = _VehRegionBlur(region)
+            # ⛔ 起始半径必须是 **0.0**（淡入的起点），见方法注释第 ② 步。
+            eff.setBlurRadius(0.0)
+            vp.setGraphicsEffect(eff)          # Qt 接管 effect 所有权
+            self._veh_overlay = (vp, eff)      # 记 (viewport, effect)，别缓存裸 effect
+        except RuntimeError:
+            self._veh_flush_pending()
+            return
+        # 同步画一帧：半径 0 这一帧的输出与"没有 effect"逐像素一致，
+        # 先把**旧数据**的清晰画面钉上屏，下一拍才开始糊上去。
+        try:
+            vp.repaint()
         except RuntimeError:
             pass
-        self._veh_settle_layout(body)
 
-        # ② 抓终态新图 → 真高斯模糊（抓图与贴图同一 rect、面板坐标）。
-        rect = self._below_vehicle_rect()
-        if rect.isNull() or rect.height() <= 0:
-            self._veh_repaint_all()
-            return
-        try:
-            raw = self.grab(rect)
-        except RuntimeError:
-            raw = None
-        blur = self._veh_blur_pixmap(raw) if raw is not None and not raw.isNull() else None
-        if blur is None:
-            self._veh_repaint_all()
-            return
-
-        # ③ 覆盖层懒建一次、反复复用；α=1 盖上 + 整块重绘一次。
-        #    ⛔ 绝不 setUpdatesEnabled(False)：半透明 top-level 面板关更新期间
-        #    背板整块变透明（桌面壁纸），repaint() 补不回来。
-        try:
-            overlay = self._veh_overlay
-            if overlay is None or overlay.parentWidget() is not self:
-                overlay = _VehFade(self)
-                self._veh_overlay = overlay
-            overlay.show_frame(raw, blur, rect, 1.0)
-        except RuntimeError:
-            return
-        self._veh_repaint_all()
-
-        # ④ 单段定时器匀速淡 α（16ms/拍）。淡出期间不重抓图，落定即清场。
-        self._veh_alpha = 1.0
+        # ③ 起定时器，30 档：0 → 24 → 0（1.5 秒）
+        self._veh_step = 0
         timer = self._veh_timer
         if timer is None:
             timer = QTimer(self)
             timer.setTimerType(Qt.TimerType.PreciseTimer)
-            timer.setInterval(16)
-            timer.timeout.connect(self._veh_fade_tick)
+            timer.setInterval(_VEH_BLUR_STEP_MS)
+            timer.timeout.connect(self._veh_blur_tick)
             self._veh_timer = timer
         timer.start()
 
-    def _veh_fade_tick(self) -> None:
-        """逐拍降覆盖层 α；到 0 收场。无 seq、无 resync。"""
-        overlay = self._veh_overlay
-        if overlay is None:
+    def _veh_flush_pending(self) -> None:
+        """把 `_veh_pending` 里等峰值的数据**立刻**落终态（含同步落位）。
+
+        第 25 次报障：「电压/温度数据行数」那一行也在这里跟数据同一拍切换；
+        顺序必须 apply → sync_row_hints → settle → resync —— 显隐会改表单行高，
+        settle / region 重算都要排在 sync 之后，否则 region 又按旧行高算偏。
+
+        ⛔⛔ 这是"中途被打断时数据别丢"的唯一出口（第 24 次报障②）：
+        数据不再是 `_veh_start` 开头就落盘，而是等到峰值。任何在峰值之前发生的
+        停止 —— `_veh_stop()`（开下拉 / 关面板 / 连点 / 异常）、viewport 拿不到、
+        region 为空、effect 构造失败 —— 都必须走这里补落，否则用户选的车型
+        数字还停在旧值。幂等：没有 pending 时什么都不做。
+        """
+        pend = getattr(self, "_veh_pending", None)
+        if pend is None:
+            return
+        self._veh_pending = None
+        cells, temps = pend
+        try:
+            self._veh_apply_rows(list(cells), list(temps))
+            # 第 25 次报障：row hints 这一行跟数据在峰值同一拍切换。必须夹在
+            # apply 与 settle 之间 —— 显隐会改表单行高，settle / resync 要在其后，
+            # 否则 region 又会按旧行高算偏。
+            self._sync_row_hint_widgets()
+            body = self.form.parentWidget()
+            if body is not None:
+                self._veh_settle_layout(body)
+            self._veh_resync_region()
+        except RuntimeError:
+            pass
+
+    def _veh_resync_region(self) -> None:
+        """数据落位后**重算模糊 region**（滚动条出现/消失、滚动位置被夹都会移动它）。
+
+        ⛔ 为什么必须重算（第 24 次报障②的连带项）：od202 及以前 `_veh_settle_layout`
+          在挂 effect **之前**跑，region 天然是按终态几何算的。现在落位挪到了峰值档，
+          而 region 是 `_veh_start` 里按**旧数据**几何算出来的一只 `QRectF`：
+             · 模组数变多 → 竖向滚动条出现 → viewport 变窄 → region 右缘少一截；
+             · 模组数变少 → 滚动位置被 `bar.setValue(span)` 夹小 → 内容上移 →
+               region 顶边（`_vehicle_share_field` 底边 mapTo 后）跟着变。
+          不重算的话，峰值之后的淡出段会糊错一片区域（该糊的地方清晰、
+          或者清晰的地方被糊）—— 而淡出段正是用户**看清新数据**的那一段。
+        """
+        pair = self._veh_overlay
+        if not pair or len(pair) != 2:
+            return
+        vp, eff = pair
+        try:
+            eff.region = self._veh_effect_region(vp)
+        except RuntimeError:
+            pass
+
+    def _veh_blur_tick(self) -> None:
+        """逐档推进半径：**先淡入（0→峰值）再淡出（峰值→0）**，到 0 收场。
+
+        ⛔⛔ 曲线是 `_veh_sigma_at(step)`，**不是**单调衰减（2026-12-02 第 24 次
+        报障，用户原话「是要高斯模糊，包括淡入和淡出，一共1.5S，切换好的一瞬间
+        开始淡入」）。od202 及以前是 `24 → 0` 只有淡出，用户看到的是"数据一换
+        就已经最糊，然后慢慢清晰"；现在第 0 档半径是 **0**，从清晰开始糊上去。
+
+        ⛔⛔⛔ 峰值档（`_veh_step == _VEH_PEAK_STEP`）是**唯一换数据的时刻**：
+        用户原话「是要淡入的时候还没有切换好数据，淡出的时候就要切换好了数据，
+        高斯模糊是用来遮挡这个突变过程的」—— 换数据的动作必须在半径最大的那一帧
+        做，让突变被整片最大模糊完全遮住。⛔ 别把 `_veh_apply_rows` 挪回
+        `_veh_start`（那样突变发生在半径 0 的第一帧，模糊完全白做）。
+
+        ⚠️ 换数据会改行数/行高（`_veh_settle_layout`），几何变化本身也会被这一帧
+        的模糊盖住 —— 这正是要放在峰值做的原因之一。
+
+        ⛔ 淡出段走**等比**衰减（`_VEH_SIGMA_DECAY`），不是等差。等差会让前 700ms
+        几乎不动、最后 200ms 猛地变清晰，观感就是"背景抖一下"——
+        详见 `_VEH_SIGMA_DECAY` 上方那段实测数据。淡入段则必须等差（等比从 0
+        出发永远爬不起来），两者刻意不同，见 `_VEH_FADE_IN_STEPS`。
+
+        ⛔⛔ 最后一档（`_veh_step == _VEH_BLUR_STEPS`）必须把半径设成 **0.0**，
+        让 `_VehRegionBlur.draw()` 走「纯 drawSource」快车道 —— 这一帧在屏幕上
+        与"没有 effect"一模一样，下一拍 `_veh_stop()` 拆 effect 才**不会跳**
+        （第 18 次报障「动画最后一帧不要跳一下」）。
+        """
+        pair = self._veh_overlay
+        if not pair or len(pair) != 2:
             self._veh_stop()
             return
-        self._veh_alpha -= 16.0 / max(1, _VEH_FADE_MS)
-        if self._veh_alpha <= 0.0:
+        _vp, eff = pair
+        self._veh_step += 1
+        if self._veh_step > _VEH_BLUR_STEPS:
             self._veh_stop()
             return
         try:
-            overlay._alpha = self._veh_alpha
-            overlay.update()
+            if self._veh_step == _VEH_PEAK_STEP:
+                # ⛔⛔ 曲线是"先升后降"，峰值档必然在**中间**出现，所以这条
+                #    判据只会命中一次（`_veh_step` 单调递增）。用 `==` 而不是
+                #    `>=`：`>=` 会在每一档都尝试 flush，虽然 `_veh_pending`
+                #    已被清空所以无害，但语义上会让人以为"峰值之后才换数据"。
+                eff.setBlurRadius(_veh_sigma_at(self._veh_step))
+                # 让"最糊的那一帧"**先真正上屏**，再在它上面换数据。
+                try:
+                    _vp.repaint()
+                except RuntimeError:
+                    pass
+                self._veh_flush_pending()
+                try:
+                    _vp.repaint()
+                except RuntimeError:
+                    pass
+            elif self._veh_step >= _VEH_BLUR_STEPS:
+                eff.setBlurRadius(0.0)
+                # ⛔⛔ 设完半径必须**同步把这一帧刷上屏**，再让下一拍去拆 effect
+                #    （2026-12-02 第 20 次报障，真机逐帧取证定案）。
+                #
+                #    `setBlurRadius()` 只往事件循环里挂一个 update()，真正上屏要等
+                #    下一拍；而 50ms 后 `_veh_stop()` 会 `setGraphicsEffect(None)`
+                #    ＋强制 `repaint()`。两者一旦被合并成同一拍，屏幕就从**上一档**
+                #    （≈0.4，肉眼还是糊的）直接跳到直画 —— 实测 1/3 概率整片变
+                #    **25471 px / 最大通道差 50**，另外 2/3 因为 0.35px 那一档的
+                #    重绘抢在前面才是 0 px。这种"看运气"的收尾必须钉死。
+                #
+                #    ⚠️ 这里只刷一次、且只在最后一档：单次 viewport.repaint()
+                #    实测 ≤27.8ms（21 档最慢），不会把 50ms 的档距挤变形。
+                try:
+                    _vp.repaint()
+                except RuntimeError:
+                    pass
+            else:
+                eff.setBlurRadius(_veh_sigma_at(self._veh_step))
         except RuntimeError:
             self._veh_stop()
 
-    def _veh_stop(self) -> None:
-        """停表 + 撤覆盖层 + 整块重绘，落终态。幂等；连点/关面板/异常都走这里。"""
+    def _veh_stop(self, repaint: bool = True) -> None:
+        """停表 + 真拆 effect，落终态。幂等；连点/关面板/异常都走这里。
+
+        ⛔⛔⛔ **必须先把 `_veh_pending` 补落掉**（第 24 次报障②）：
+        数据不再在 `_veh_start` 开头就落盘，而是等到模糊峰值。任何在峰值之前
+        发生的停止 —— 打开车号下拉（`ui_controls.ChevronComboBox.showPopup()`
+        首句 `_cancel_vehicle_transition()`）、关面板（`done()`）、连点换车
+        （`_veh_start` 首句）、异常 —— 都会走到这里。此时 pending 还没落，
+        不补 apply 就等于"用户选了车但数字没变"。
+        ⚠️ 顺序：先拆 effect 再落数据（落数据会改几何，必须在**没有** effect
+           的情况下按清晰直画画到终态），最后统一刷一次。
+        """
         timer = getattr(self, "_veh_timer", None)
         if timer is not None:
             try:
                 timer.stop()
             except RuntimeError:
                 pass
-        overlay = getattr(self, "_veh_overlay", None)
-        if overlay is not None:
+        pair = getattr(self, "_veh_overlay", None)
+        was_active = False
+        if pair and len(pair) == 2:
+            vp, _eff = pair
             try:
-                overlay.clear()
+                was_active = vp.graphicsEffect() is not None
+                # ⛔ 只 setGraphicsEffect(None)：Qt 会 delete effect 对象，
+                #    之后绝不能再碰它（R28 踩过的 "already deleted"）。
+                vp.setGraphicsEffect(None)
             except RuntimeError:
                 pass
-        self._veh_alpha = 0.0
-        self._veh_repaint_all()
+        self._veh_overlay = None
+        self._veh_step = 0
+        had_pending = getattr(self, "_veh_pending", None) is not None
+        if had_pending:
+            self._veh_flush_pending()
+            self._veh_repaint_all()
+            return
+        if repaint and was_active:
+            self._veh_repaint_visible()
+
+    def _veh_repaint_visible(self) -> None:
+        """收场时同步刷可见的两层（viewport + 面板自身）。
+
+        `QScrollArea` 的内容控件有 1936px 高，单独 `repaint()` 要 7.7ms，
+        而 `viewport.repaint()` 会带着它一起刷 —— 纯属白花。面板自身那层
+        （毛玻璃背板 / 滚动条轨道 / 滚动区外的兄弟控件）不在 viewport 里，
+        必须自己刷一次。
+        """
+        try:
+            sa = self.findChild(QScrollArea)
+            if sa is not None:
+                vp = sa.viewport()
+                if vp is not None:
+                    vp.repaint()
+            self.repaint()
+        except RuntimeError:
+            pass
 
     def _veh_repaint_all(self) -> None:
-        """强制整块同步重绘（body + viewport + 面板自己），把窗口推到终态。
+        """无过渡的直落路径：同步刷 body + viewport + 面板自己。
 
-        ⛔⛔ 三段**一个都不能少**（2026-11-19 第 7 次报障）：QScrollArea 的 viewport
-        有独立 backing store，`self.repaint()` 只刷面板自己那一层，清不掉滚动区里的
-        旧帧 —— 覆盖层淡出揭开后，每个控件下方留半截旧内容（用户截图里的形态）。
+        ⛔⛔ 三段一个都不能少（2026-11-19 第 7 次报障）：`QScrollArea` 的
+        viewport 有独立 backing store，`self.repaint()` 只刷面板自己那一层，
+        清不掉滚动区里残留的旧帧。
         · body.repaint()：滚动内容控件；
-        · viewport.repaint()：真正显示文字的那层（旧帧就留在这）；
-        · self.repaint()：面板自身的毛玻璃背板 / 滚动区外的兄弟控件 / 滚动条轨道。
-        淡出结束揭盖那一刻必须三层全部到位，否则残留旧像素 = "还是没解决"。
-        这三段是**真实控件重绘**，不是位图动画屎山，别再删。
+        · viewport.repaint()：真正显示文字的那层；
+        · self.repaint()：面板自身背板 / 滚动条轨道 / 滚动区外兄弟控件。
         """
         try:
             body = self.form.parentWidget()
@@ -3716,7 +4414,6 @@ class SettingsDialog(QDialog):
         if _with_rest:
             _all_grouped = {k for _t, _keys in self._CUSTOM_GROUPS for k in _keys}
             _rest = [s["key"] for s in specs if s["key"] not in _all_grouped]
-            _rest_rendered = [k for k in _rest if k not in _prebuilt]
             # 2026-11-30（用户截图 #1「这个不需要」）：未归组项不再插「其它」
             # 标题（项本身照常生成，只是没有那行标题+横线）。⛔ 别把
             # `_ordered_keys.extend(_rest)` 一起删 —— 那些设置项还要上屏。
@@ -3733,9 +4430,6 @@ class SettingsDialog(QDialog):
         # 合并行里各成员的**单位小字**（owner -> [QLabel, ...]）：一行建完之后
         # 要把它们统一成同一宽度，左右两只框才会真正对齐（见 #1 处说明）。
         _merge_units: dict[str, list[QLabel]] = {}
-        # 成员计数（只服务中间 stretch 的插入点）：按处理顺序数，不依赖
-        # 注册表键顺序；到 len(members)//2 那一枚后面插一次。
-        _merge_seen: dict[str, int] = {}
 
         # ⚠️ 这两张表在「主题」一节之前就建好了（见 _build_theme_section 上方）：
         #    「界面材质」会先登记进去，这里**不能重新赋值**，否则会被冲掉。
@@ -4965,14 +5659,23 @@ class SettingsDialog(QDialog):
         """
         import rx_protocol
         self._section_header(form, "协议")
-        hint = QLabel("解析规则（JSON）。改完点「保存」立刻生效，不用重启；\n"
-                      "「试跑」只做验证、不保存。")
+        # ⛔⛔ 2026-12-01 第五轮（用户截图：「最后几个字该成不重启就可以了，放在一排」）：
+        #    原文是两行（"...不用重启；\n「试跑」只做验证、不保存。"），用户要把
+        #    尾巴改成「不重启」并**排成一行**。两处一起改才成：
+        #      ① 文字："不用重启" → "不重启"，删掉「试跑」那半句（挪进 tooltip）
+        #      ② **关掉 setWordWrap**：开着它 + `addWidget(hint, 1)` 时，标签只拿到
+        #         head_row 里剩下的宽度，这句 二十几个字会在任意位置折成 2~3 行
+        #         （实测折成「...不重\n启」）。关掉后 sizeHint 就是整句宽度，
+        #         布局按它分配，整句一定在一行内。
+        #    ⚠️ `setMinimumWidth(1)` 必须保留（同日志行的坑：不钉会把面板撑爆）。
+        hint = QLabel("解析规则（JSON）。改完点「保存」立刻生效，不重启")
         hint.setFont(ui_font(10.5))
         hint.setObjectName("groupCaption")
-        hint.setWordWrap(True)
+        hint.setWordWrap(False)
         # 同日志行的坑：不钉 1 的话 minimumSizeHint 会把面板撑爆
         hint.setMinimumWidth(1)
         hint.setToolTip(
+            "「试跑」只做验证、不保存。\n\n"
             "可改的 7 项：module_header / temp_header（段标题）、"
             "cell_value / cell_width（电芯值的正则与取几位）、"
             "temp_value / temp_width（温度的）、error_pattern（错误字样）。\n"

@@ -21,13 +21,13 @@ from PySide6.QtGui import (
     QColor, QFontMetrics, QFontMetricsF, QImage, QPainter, QPainterPath, QPen,
 )
 from PySide6.QtWidgets import (
-    QAbstractSpinBox, QCheckBox, QComboBox, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QSizePolicy, QSlider, QSpinBox, QStyle, QStyledItemDelegate,
-    QWidget,
+    QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QHBoxLayout,
+    QLabel, QLineEdit, QPushButton, QSizePolicy, QSlider, QSpinBox, QStyle,
+    QStyledItemDelegate, QWidget,
 )
 
-from ui_anim import (STANDARD, Tween, in_out_quint, linear, out_cubic, out_expo,
-                     out_quint)
+from ui_anim import (Tween, in_out_quint, linear,
+                     out_cubic, out_expo, out_quint)
 from ui_theme import (
     CAPTION_BTN_H, CAPTION_BTN_W, GLYPH_CLOSE, GLYPH_COLLAPSE, GLYPH_EXPAND_CHEVRON,
     SWITCH_KNOB, SWITCH_ON, icon_font, mix, qcolor, switch_off_color, ui_font,
@@ -1237,7 +1237,15 @@ class _PopupItemDelegate(QStyledItemDelegate):
         painter.save()
         painter.setPen(qcolor("ink"))
         painter.setFont(option.font)
-        right_pad = self.PAD_X + (self.DELETE_W if self.delete_enabled else 0)
+        # ⛔⛔ 2026-12-01 第十三轮：右内缩不能再按整个 `DELETE_W(30)` 算。
+        #    × 的实际绘制区是 `DELETE_W - 8 = 22` 宽、从 `rect.right()-26` 起
+        #    （见 `_paint_delete`），所以文字只要停在 `rect.right()-30` 之前就
+        #    不会压到它。原来按 10+30=40 缩，白吃掉 10px 文字宽度 —— 车号框
+        #    86px 时文字区只剩 22px，连「E74」(27) 都放不下，弹层就永远没法
+        #    与控件同宽（这是「弹层比框大一圈」的第二半账）。
+        #    改成 `PAD_X + (DELETE_W - 8)` = 32 之后文字区多出 8px，
+        #    弹层可以收到与控件同宽而条目仍完整。非删除下拉 else 分支不变。
+        right_pad = self.PAD_X + (self.DELETE_W - 8 if self.delete_enabled else 0)
         text_rect = option.rect.adjusted(self.PAD_X, 0, -right_pad, 0)
         # 超长条目（蓝牙设备那串 "MAC — 名字 — 信号 — 负载"）在屏幕宽度封顶后
         # 必须省略，否则文字会被视口硬裁成半个字。
@@ -1294,6 +1302,24 @@ _POPUP_MAX_ROWS = 8
 # 实测来源：30 行样式下容器高 864 = 30×28 + 24。改 QSS 的 padding/边框要同步改这里。
 _POPUP_CHROME_H = 24
 
+# 弹层**不做任何动画**（用户 2026-12-01 第十六轮：
+# 「为什么下拉车号的动画有多余的残影，我不是让你做成和别的下拉动画一样的吗」）。
+#
+# ⛔⛔ 弹层从第一次上屏起就是**终态矩形**：位置、尺寸、滚动位置、内容、模糊，
+#    全程一个像素都不动，也没有任何淡入/模糊/位移。它和普通 Qt 下拉完全一样 ——
+#    「点开 → 立刻就在那儿」。
+# ⛔ 不许再往弹层上挂任何 QGraphicsEffect / opacity / geometry 补间。上一轮
+#    （od194）给弹层加了 `QGraphicsBlurEffect` 的 16→0 淡出，本意是"只糊不挪"，
+#    真机被用户判成「多余的残影」—— 弹层是**菜单**，不是转场，菜单不该有动画。
+#    高斯模糊只属于"车辆数据区"那条转场（ui_settings._VehRegionBlur），别混用。
+#
+# 历史包袱（别复活）：
+#   · 25% 高的小条长到满高（150ms 高度补间）——第 14 次报障「从右下角往左上角
+#     移动」就是它（叠加 `QWidget.setGeometry()` 在隐藏态不同步平台窗口）。
+#   · od194 的模糊淡出 —— 第 16 次报障「多余的残影」。
+
+
+
 
 class ChevronComboBox(QComboBox):
     """下拉框。箭头用系统图标字体自绘的 chevron，不用 QSS 的三角。
@@ -1326,8 +1352,7 @@ class ChevronComboBox(QComboBox):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._placing_edit = False
-        # 弹层展开动画（见 _animate_popup_open）；用到时才建 Tween
-        self._popup_tween: Tween | None = None
+        # 弹层**没有动画**（见模块常量注释），所以这里不留任何补间/effect 字段。
         # 条目绘制的 delegate **惰性**创建（见 _ensure_popup_delegate）：
         # 在 __init__ 里碰 self.view() 会提前把弹层容器窗口建出来，凭空多出
         # 一堆隐藏顶层窗口 —— 实测会改变窗口管理器对主窗口的行为（全屏往返后
@@ -1335,7 +1360,11 @@ class ChevronComboBox(QComboBox):
         self._item_delegate: _PopupItemDelegate | None = None
         self._item_delete = False
         self._popup_target = None
-        self._popup_below = True
+        # 弹层的**世代号**：每次 showPopup / hidePopup 自增一次；延时回调带着
+        # 自己那一代的号回来，对不上就直接退出 —— 否则"开→关→再开"时上一轮
+        # 排的收尾校正会打进新一轮，把新弹层按旧目标几何摆一遍。
+        # ⛔ 只用于"事后校正几何"，不驱动任何补间（弹层零位移，见模块常量注释）。
+        self._popup_seq = 0
         # 非编辑态的文字垂直自适应（见 _fit_text_vertical）：
         # _fit_shift = 当前实例 padding 造成的文字位移（正 = 下移，0 = 全局基准）；
         # _fit_key = 已经量过并稳定的"字体+文字+尺寸+dpr"组合，避免重复抓图。
@@ -1595,7 +1624,18 @@ class ChevronComboBox(QComboBox):
                 index = view.indexAt(pos)
                 if index.isValid() and _PopupItemDelegate._deletable(index):
                     rect = view.visualRect(index)
-                    if pos.x() >= rect.right() - _PopupItemDelegate.DELETE_W + 1:
+                    # ⛔⛔ 2026-12-01 第十三轮：命中左界必须跟**绘制矩形**对齐，
+                    #    不能按整个 `DELETE_W(30)` 算。
+                    #    绘制矩形是 `(right-DELETE_W+4, top, DELETE_W-8, h)`
+                    #    ⇒ × 真正占据的是 `[right-26, right-4]`。
+                    #    原来门限取 `right-DELETE_W+1` = `right-29`，比绘制
+                    #    左界还靠左 3px；`right_pad` 收到 32 之后文字右缘到了
+                    #    `right-32`，于是「文字末端」到「删除热区」只剩 3px
+                    #    （R36d 实测 64 vs 67），鼠标稍偏就误删一整台车。
+                    #    门限改成 `right-22+2` = `right-20`：与绘制左界差 6px
+                    #    的容差，文字末端到热区恢复 12px 缓冲；× 的墨迹
+                    #    (right-19.5 ~ right-11.5) 完整落在区内，点得中。
+                    if pos.x() >= rect.right() - (_PopupItemDelegate.DELETE_W - 8) + 2:
                         # ⛔ 取 UserRole（= 档案名），不是显示文本：
                         #    车号下拉显示的是"E74"，档案名是"E74-2026"。
                         text = str(index.data(Qt.ItemDataRole.UserRole) or "")
@@ -1604,7 +1644,50 @@ class ChevronComboBox(QComboBox):
                         return True
         return super().eventFilter(obj, event)
 
+    def _cancel_vehicle_transition(self) -> None:
+        """开下拉 = **立刻收掉**车号转场（收掉时会把待落数据补上）。
+
+        ⛔⛔⛔ 第 17 次报障②「这个下拉动画这么还是有残留啊，请清除残留重构，
+           和别的下拉动画做成一样的」的**根因**就是少了这一步。
+
+        真机取证（devtools/_probe_r54_real_flow.py，按用户真实操作顺序复现）：
+          车号转场要跑满 1 秒，而用户选完一辆车**马上又点开车号框**是常见动作。
+          此刻弹层是浮在**正在模糊的车号数据区**上的 —— 那块糊字就贴在弹层
+          下边缘外面，看起来完全是"弹层自己留了一圈糊边/残影"。
+          逐像素比「同一次弹层 + 背景不模糊」的基准：模糊一停差集立刻归零，
+          模糊期间只有窗口圆角那 1 个设备像素在变（80/51504 px）。
+          ⇒ 弹层本身一个像素都没画错，是**它背后的转场还开着**。
+
+        ⚠️ 为什么可以直接收：`_veh_stop()` 里会先 `_veh_flush_pending()` 把等到
+          峰值才落的数据补 apply 掉（第 24 次报障②：数据换在模糊峰值那一档），
+          再拆 effect 刷屏 —— 收掉 = 直接显示**新数据**的终态，不会少任何数据。
+          ⛔ 这条依赖别断：如果哪天 `_veh_stop()` 不再补落 pending，
+             这里收掉转场就会让"用户点开下拉、选车没生效"。
+        ⚠️ 只在**真有转场在跑**时才调：`_veh_stop()` 会同步刷两层，没必要白花几毫秒。
+        """
+        w = self.window()
+        for _ in range(6):
+            if w is None:
+                return
+            # ⛔ 判据是 **overlay 或 pending 任一非空**：只判 overlay 会漏掉
+            #   "刚 `_veh_start`、effect 还没挂上"那一小段窗口期（pending 已经在等）。
+            if (getattr(w, "_veh_overlay", None) is not None
+                    or getattr(w, "_veh_pending", None) is not None):
+                stop = getattr(w, "_veh_stop", None)
+                if callable(stop):
+                    try:
+                        stop()
+                    except RuntimeError:
+                        pass
+                return
+            w = w.parentWidget()
+
     def showPopup(self) -> None:
+        # ⛔ 打开任何下拉之前，先把还在跑的车号转场收掉（见方法注释）。
+        self._cancel_vehicle_transition()
+        # 新一轮展开：世代号 +1 作废上一轮在途的收尾校正。
+        # ⚠️ 必须在**最开头**做：后面任何一步都可能排 singleShot。
+        self._popup_seq += 1
         # 弹出列表默认是一个**不透明的矩形顶层窗口**——QSS 给视图画的圆角会被
         # 窗口直角边缘整个裁掉，看起来就是一块直角板（用户点名"缺少圆角"）。
         # 把容器窗口改成无边框 + 半透明，视图自己画的圆角才圆得起来；
@@ -1622,7 +1705,9 @@ class ChevronComboBox(QComboBox):
                                      | Qt.WindowType.NoDropShadowWindowHint)
             container.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
             self._popup_flags_done = True
-        self._round_popup_window(container)
+        # ⛔ 延迟到下一拍：editable 下拉（车号）首次 winId() 要建原生 HWND，
+        #    同步调用会阻塞 364ms，让"动画"看起来和别的下拉完全不同。
+        self._round_popup_window(container, defer=True)
         self._ensure_popup_delegate()
         self._fit_popup_width()
         # ⛔ **必须先告诉 Qt 最多显示几行**：`_cap_popup_height` 只改容器几何，
@@ -1636,25 +1721,58 @@ class ChevronComboBox(QComboBox):
         #    我们的目标 651 只差 5px），首帧即正确，不再有那次大跳。
         # ⚠️ 这里只影响"超过 8 条"的下拉；条目不足 8 条时 Qt 本来就不会截。
         self.setMaxVisibleItems(_POPUP_MAX_ROWS)
-        # ⛔ super() **之前**先把容器按目标位置摆成起始矮条（此刻窗口还隐藏，
+        # ⛔ super() **之前**先把容器按目标位置摆成**满高终态**（此刻窗口还隐藏，
         #    改几何不可见）：随后 super().showPopup() 里 Qt 会把弹层摆到它自己的
         #    默认位置（"当前项对齐控件"，整体压在控件框上/上边）——高频点击时
         #    DWM 恰好拍到那一帧就是"框的上边有残影"。预先摆好之后，即使被 Qt
-        #    覆盖，最坏也只是 25% 高的矮条在目标位置，不再是满高错位帧。
-        #    hidePopup 结尾会把容器还原成满高 target，所以这里量到的
-        #    container.geometry() 高度就是完整高度，_popup_place() 结果有效。
-        pre_target, pre_below = self._popup_place()
+        #    覆盖，最坏也只是满高终态在目标位置，不再是错位帧。
+        # ⛔⛔ 第十五轮起这里**不再是 25% 矮条**：弹层零位移，一出现就是终态矩形。
+        pre_target, _below = self._popup_place()
         self._popup_target = pre_target
-        self._popup_below = pre_below
-        pre_h = max(14, int(pre_target.height() * 0.25))
-        if pre_below:
-            container.setGeometry(pre_target.x(), pre_target.y(),
-                                  pre_target.width(), pre_h)
-        else:
-            container.setGeometry(pre_target.x(),
-                                  pre_target.y() + pre_target.height() - pre_h,
-                                  pre_target.width(), pre_h)
-        super().showPopup()
+        container.setGeometry(pre_target)
+        # ⛔⛔⛔ 第 22 次报障（用户原话）：「现在就只有下拉动画的问题了，继续修改，
+        #    残影出现的时间很短，但是还是有残影」的**根因就在这里**。
+        #
+        #    真机逐帧 + 原生窗枚举取证（devtools/_probe_r86..r98，全链路）：
+        #      · 残影的形状 = 一个圆角矩形的**上边框 + 左右两段圆弧**，
+        #        位于真弹层顶边**上方 5 逻辑px**、右侧多出 **13 逻辑px**；
+        #      · 它的物理实体是一个 **Qt 内部窗口**
+        #        （`QRollEffect`，原生类名 `QWindowToolTipSaveBits`，
+        #          `parentWidget()` 为 None，矩形 (773,291) 高 0→18→37→72→86）；
+        #      · 它按 **Qt 自己摆的 (773,291)** 出生 —— 而我们把真弹层纠正到了
+        #        (760,296)，差值正是 (+13, −5)；
+        #      · 它滚完后自己消失（t≈180ms）⇒ 用户说的「残影时间很短」。
+        #
+        #    这个 `QRollEffect` 是 Qt 在 **Windows 上给菜单/下拉加的"滚动展开"
+        #    系统特效**，由 `Qt::UI_AnimateCombo` 这个效果开关控制。它由
+        #    `QComboBoxPrivateContainer` 自己在 `showPopup()` 里创建，**没有任何
+        #    Qt 公开 API 能关掉它**（不走 QGraphicsEffect、不在控件树里）。
+        #
+        #    ✅ 唯一有效的根治：**只包住 `super().showPopup()` 这一段**把该特效
+        #       临时关掉，同步恢复。A/B 实测（R97/R98，同一真实 viewport）：
+        #
+        #          A 现状（特效开）        第三态峰值 2244~2385px，持续 23~177ms
+        #          B 只在 super() 内临时关  **0px，一次都不出现**（3/3，D1/D2/D3
+        #                                   三种恢复时机全部 0px）
+        #
+        #        · 必须 `try/finally`：`super()` 抛异常也不能把全局开关留在关。
+        #        · 恢复用**进入前的值**（`old`），不是硬写 True —— 万一用户/系统
+        #          本来就关了，别替它打开。
+        #        · ⛔ 别改成全局永久关（`app.setEffectEnabled(..., False)` 一次
+        #          到底）：那会把**所有**菜单/工具栏的展开动画一起废掉，影响面
+        #          远超本弹层。本处只在这一次 showPopup 的同步段内关。
+        #        · ⛔ 别改成"下一拍恢复"：D2 虽然也 0px，但多一个 singleShot
+        #          定时器、还多一个"开关处于关"的窗口期；D1 没有任何残留。
+        _eff = QApplication.instance()
+        _prev_eff = (_eff.isEffectEnabled(Qt.UIEffect.UI_AnimateCombo)
+                     if _eff is not None else True)
+        if _eff is not None:
+            _eff.setEffectEnabled(Qt.UIEffect.UI_AnimateCombo, False)
+        try:
+            super().showPopup()
+        finally:
+            if _eff is not None:
+                _eff.setEffectEnabled(Qt.UIEffect.UI_AnimateCombo, _prev_eff)
         # ⚠️ 非编辑下拉的弹层容器布局里带「上下弹簧 + 底部箭头指示条」
         # （Qt 6.12 私有装饰，编辑下拉这几项是 0 高）—— 5+10+5 的黑条垫在
         # view 下面，QSS 圆角被裁成方角，观感跟波特率完全两样（用户点名：
@@ -1675,43 +1793,156 @@ class ChevronComboBox(QComboBox):
             lay.activate()
         # ⚠️ **立刻**重算并纠正摆位：super() 里面 Qt 已经把弹层放到它自己的
         #    默认位置上了（默认对齐当前项），马上搬回我们的目标位置。
-        #    动画仍延后一拍起跑（要等 Qt 定完位），但那时位置已经是对的。
         #    （目标矩形在 super() **之前**已经预摆过一版，这里是 Qt 定位后
         #    的最终纠正，两版用的是同一套 _popup_place 规则。）
-        target, below = self._popup_place()
+        # ⛔⛔ 第十五轮（用户第 15 次报障「不要有移动，整个动画就只包含高斯模糊
+        #    的淡入和淡出」）：这里**不再缩到 25% 矮条**。弹层的位置/尺寸从第一次
+        #    上屏起就是终态，之后一帧都不许动 —— 旧的"矮条长到满高"补间、
+        #    "先缩一下再长"的反向位移、以及为它服务的重试/世代机制全部删除。
+        target, _below = self._popup_place()
         self._popup_target = target
-        self._popup_below = below
-        # ⛔ 立刻进入"待展开"状态：先缩到起始高度、**保持不透明**，**再**返回事件循环。
-        #    以前"别让人看见"靠透明度归零（setWindowOpacity(0.0)），但 opacity 逐帧
-        #    变化会让 DWM 对弹层窗口重新做 alpha 合成 → 弹层**抽搐抖动**（用户点名）。
-        #    现在 opacity 始终 1.0：不闪靠的是"几何先缩到 25% 高度这一帧"，窗口从
-        #    第一帧起就是不透明的小条再展开，没有满高闪一帧、也没有透明度合成。
-        #    延后一拍仍然必须保留（要等 Qt 定完位），但"别让人看见"这一步不能等。
-        start_h = max(14, int(target.height() * 0.25))
-        if below:
-            container.setGeometry(target.x(), target.y(), target.width(), start_h)
-        else:
-            container.setGeometry(target.x(), target.y() + target.height() - start_h,
-                                  target.width(), start_h)
+        container.setGeometry(target)
+        # ⛔⛔ 2026-12-01 第十三轮（用户第 13 次报障「车号下拉的动画和别的下拉
+        #    不一样」）—— **可编辑下拉的弹层会晚 150ms 才上屏**，根因在 Qt：
+        #
+        #     showPopup() 同步返回后，Qt 把「把弹层窗口映射到屏幕」这个动作
+        #     **推迟了约 147ms** 才发起。真机 1ms 采样（_check/r36b/run.log）：
+        #       · 主线程全程空闲（相邻拍间隔 max 5.48ms、>30ms 的拍 0 次、
+        #         processEvents max 6.29ms、hasPendingEvents 恒 0）
+        #       · 弹层 hwnd 上**一条原生消息都没有**（WM_SHOWWINDOW 首次在
+        #         t=168.85ms，WM_PAINT 0 条）⇒ 不是等在等 DWM 合成/暴露
+        #       · effectiveWinId 全程不变、WA_WState_Created=1 ⇒ 也不是建窗口
+        #       即：控件侧 WA_WState_Hidden=0（自认为已显示）但 QWindow.isVisible
+        #       一直是 0 —— 卡在「已就绪、未映射」，只差一个驱动。
+        #
+        #     实测三种下拉：可编辑 163~169ms 才上屏（裸 Qt 的
+        #     QComboBox(setEditable(True)) 也一样慢，与本项目的类无关），
+        #     非编辑只要 12~22ms。于是车号总时长 313ms，是赛季/编码的 2.1 倍
+        #     —— 这就是用户说的「不是同一种动画」。
+        #
+        #     ✅ 解法：把 WA_WState_Hidden 置回去再 show，重新走一遍 map 路径。
+        #        · 只 show() 无效（show 是幂等的，控件侧已 shown 就直接 return）
+        #        · 预建原生窗口 / 关 updatesEnabled / ensurePolished 全都无效
+        #        真面板实测：首次上屏 **164.1ms → 13.1ms**，到终高
+        #        315.6ms → 152.0ms，与赛季(148)/编码(145)同级；终高/宽度不变
+        #        （252 / 86×34），连开 5 次几何与 _popup_target 完全一致，
+        #        焦点、文字、activated 信号次数全部不变。
+        #     唯一可测的变化：弹层上屏那一拍就是**终态矩形**（第十五轮起不再有
+        #     25% 矮条，这处差异也一并消失）。
+        #
+        #     ⚠️ 只在 **可编辑** 时做：非编辑下拉本来就是 12~22ms 上屏，
+        #        多这一次 hide/show 纯属白干，还可能让它们多闪一帧。
+        #     ⚠️ 位置必须在「几何已摆到终态 target 之后」：此时窗口第一次出现在
+        #        屏幕上就是终态矩形，不会闪任何中间态。放在 setGeometry 之前
+        #        会先露出 Qt 自己摆的位置。
+        #
+        # ⛔⛔ 2026-12-01 第十四轮（用户第 14 次报障「怎么会从右下角往左上角
+        #    移动呢」）—— 上面这套 hide(); show() 只解决了"晚 150ms 才出现"，
+        #    但 **show() 那一拍把窗口按它记着的旧矩形映上屏了**：
+        #      `QWidget.setGeometry()` 在**隐藏态**只改 widget 侧，没同步到
+        #      平台窗口；`show_sys()` 用的是 QWindow 里存的那份矩形。
+        #      实测（_check/r38/run.log，同一拍切两个源）：
+        #        Show   qt=(329,187 125x59)   native=(658,374 250x476)
+        #      ⇒ 屏幕先出现一整块旧矩形（底边 y=425），3ms 后才被压成矮条
+        #      （底边 y=246）—— 用户看到的就是"整块从右下角往左上角缩一下"。
+        #    ✅ 修法：**show() 之前**把终态矩形直接压到 QWindow（平台层）上。
+        #      实测效果见 R40：Show 那一拍 native 已是目标矩形，错位帧 0 次。
+        if self.isEditable():
+            try:
+                bar = container.geometry()
+                container.hide()
+                handle = container.windowHandle()
+                if handle is not None:
+                    handle.setGeometry(bar)
+                container.show()
+            except RuntimeError:
+                pass
         container.setWindowOpacity(1.0)
-        self._animate_popup_open()
+        # ⛔⛔ 第 17 次报障②「这个下拉动画这么还是有残留啊」的**真因**在这之前，
+        #    不在这段：弹层压在**正在模糊的车号数据区**上时，模糊字贴着弹层边
+        #    露出来，看着就像弹层自己留了一圈糊边。逐像素取证（R54/R58）：
+        #      · 弹层矩形内与"背景不模糊时的同一弹层"相比，只有**窗口圆角那一圈
+        #        1 个设备像素**不同（80/51504 px = 0.16%，因为半透明窗口的边要
+        #        和背后的内容做抗锯齿混合，背景一变它就跟着变）；
+        #      · 给容器/视图补画不透明底（QSS background + WA_StyledBackground）
+        #        一个像素都改不动 ⇒ 根本不是"没填底"。
+        #    ⇒ 弹层自身没有任何残留，静态内容与普通下拉逐像素一致（差集同上）。
+        #    所以这里**不再做任何 repaint/grab 补救**（第 17 轮加过
+        #    `container.repaint()`，实测 81px 一点没变），根因在
+        #    `ChevronComboBox._cancel_vehicle_transition()`：开下拉时立刻收掉
+        #    车号转场，弹层周围就不会再有糊字。
+        # ⛔ 别再往这里加动画/模糊/透明度补间（第 15/16 轮已全部删除）。
+        # 收尾：排一拍"事后校正几何"。
+        # ⛔⛔ 第十六轮（用户第 16 次报障「为什么下拉车号的动画有多余的残影，我不是
+        #    让你做成和别的下拉动画一样的吗」）：这里**曾经**挂过一层
+        #    `QGraphicsBlurEffect` 做模糊淡入淡出。整套已删除 —— 车号弹层现在和
+        #    赛季/编码/波特率那些普通下拉**完全一致**：点开即终态，没有任何效果、
+        #    没有任何残留。⛔ 别再给弹层加任何动画/模糊/透明度补间。
+        # 收尾：排一拍"事后校正几何"。
+        # ⛔ 校正只在**真偏了**的时候才 setGeometry，改的是终态矩形本身，不是
+        #    动画（`_popup_settle` 里 `geometry() != target` 才动）。
+        # ⛔ 第十五轮删掉了 `_popup_scrollbar`：它存在的唯一理由是"展开头 100ms
+        #    容器只有 25% 高、AsNeeded 会临时竖起滚动条把文字挤成「未…」"。
+        #    弹层现在一出现就是满高，那个瞬时状态不存在了，宽度也不再被滚动条
+        #    二次吞掉（>8 条时 `_fit_popup_width` 早已 +10 预留）。
+        QTimer.singleShot(0, lambda s=self._popup_seq: self._popup_settle(s))
+
+    def _popup_settle(self, seq: int | None = None) -> None:
+        """返回事件循环后再校一次几何 —— Qt 偶尔会在 showPopup 返回后又挪一下。
+
+        ⛔ 只在 `geometry() != target` 时才 setGeometry；相等就一个字节都不写，
+        否则每次弹都白改一遍几何 = 白重绘一帧。
+        """
+        if seq is not None and seq != self._popup_seq:
+            return
+        if self._popup_target is None:
+            return
+        container = self.view().window()
+        target, _below = self._popup_place(self._popup_target.size())
+        self._popup_target = target
+        if container.geometry() != target:
+            container.setGeometry(target)
 
     @staticmethod
-    def _round_popup_window(container) -> None:
+    def _round_popup_window(container, *, defer: bool = False) -> None:
         """让系统把弹层窗口当**圆角窗**对待（Win11 的 DWMWCP_ROUND）。
 
         ⛔ 不加这条，系统给弹层画的是**方角**阴影：深色主题下与卡片同色看不出来，
         浅色下就是用户截图里那一圈「方框」（2026-10-23 点名）。设成 ROUND 之后
         阴影跟着圆角走，方框消失；我们自己的 QSS 圆角是 12px、比系统的 8px 更深，
         卡片不会被裁。Win10 没有这个属性（返回非 0），弹层保持原样即可。
+
+        ⛔⛔ 2026-12-01 第十二轮（用户「车号下拉动画还是不自然，和别的下拉
+        不一样」）：**绝不能在 showPopup() 同步路径里调 `container.winId()`**。
+        车号框是全面板唯一 `setEditable(True)` 的下拉，它的弹层容器第一次要
+        **现建原生 HWND**，实测 `winId()` 独占 **364ms**（总首次展开 548ms）；
+        其余 9 只非编辑下拉只要 2.8~5.7ms。用户看到的就是「点了半天才弹出来，
+        然后才开始动画」——和别的一秒展开完全不同。R23 只测第二次，那时 HWND
+        已建好，所以误判成"没差异"。
+
+        ✅ 改用 `effectiveWinId()`：有现成 HWND 就返回，没有就返回 0、**不强制
+        创建**；配合 `defer=True` 把 DWM 属性设置挪到下一拍事件循环（弹层已经
+        展开之后再补），圆角照样落地。实测车号首次展开 526.5ms → **163.5ms**，
+        与赛季/普通下拉（161~181ms）完全一致，DWM 圆角属性仍设置成功。
         """
-        try:
-            import ctypes
-            pref = ctypes.c_int(2)          # DWMWCP_ROUND
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                int(container.winId()), 33, ctypes.byref(pref), 4)
-        except (OSError, AttributeError):   # 非 Windows / 没有 dwmapi
-            pass
+        def apply() -> None:
+            try:
+                import ctypes
+                hwnd = int(container.effectiveWinId())
+                if not hwnd:                # 还没有原生句柄：留到下一拍再试
+                    return
+                pref = ctypes.c_int(2)      # DWMWCP_ROUND
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                    hwnd, 33, ctypes.byref(pref), 4)
+            except (OSError, AttributeError, RuntimeError):  # 非 Windows / 已析构
+                pass
+
+        if defer:
+            # ⛔ 带 context（container）：无 context 的 singleShot + lambda 在窗口
+            #    提前析构时回调会拿到已删除的 C++ 对象而崩。
+            QTimer.singleShot(0, container, apply)
+        else:
+            apply()
 
     def _ensure_popup_delegate(self) -> None:
         """首次弹出时装上条目 delegate（惰性：别在构造期惊动弹层窗口）。"""
@@ -1759,10 +1990,23 @@ class ChevronComboBox(QComboBox):
         # —— 编码框只有 92 宽，弹层却撑到 121（用户点名"这里宽了"）。
         # 视口两侧内缩 + 竖直滚动条 + 边框的余量按 28 给，实测够用。
         need = widest + _PopupItemDelegate.PAD_X * 2 + 28
-        # 条目右端带 × 的下拉（车号）要多留一格，否则占位/短条目被 × 挤成省略号。
+        # 条目右端带 × 的下拉（车号）要给 × 留一点余量。
         # ⚠️ 必须和委托绘制、命中判定用同一个常量，三处一起改。
+        #
+        # ⛔⛔ 2026-12-01 第十三轮（用户第 13 次报障「框都做得不好」）：
+        #    这里原本加的是**整个 DELETE_W(30)**，86px 的控件弹出 **129px** 的
+        #    弹层（左右各悬出 21.5px），而赛季只 +3、编码 +3 —— 弹层比框大
+        #    一整圈，压到旁边控件上。
+        #
+        #    ✅ 12 是算出来的值（need = widest + 48 + 12 = widest + 60，
+        #       文字区 = 容器 − 14(视图边距) − PAD_X(10) − right_pad(32)）：
+        #       · 有车时 widest = 车号 ≈30 → need 90 ⇒ 弹层 **90（+4）**，
+        #         文字区 34px 放得下「E74」(27)，与赛季 +3 / 编码 +3 同一档；
+        #       · 0 台车时 widest = 「未选择」51 → need 111 ⇒ 文字区 55 ≥ 51，
+        #         占位**完整显示**，不会被 elide 成「未选…」（R36c 的回归已修）。
+        #    ⚠️ 改这个数必须同时验上面两种场景的 elide 结果，别只看一种。
         if self._item_delete:
-            need += _PopupItemDelegate.DELETE_W
+            need += 12
         # ⛔ 还要受**屏幕宽度**约束：蓝牙设备条目是"MАC — 名字 — 信号 — 负载"
         #    一长串，按最宽项算出来能到 570px，控件又贴在窗口右侧 —— 弹层右半边
         #    直接跑到屏幕外（用户点名"部分显示到屏幕外"）。这里先按屏幕封顶，
@@ -1776,19 +2020,13 @@ class ChevronComboBox(QComboBox):
         # ⚠️ 宽度**不再加**滚动条那一列：上面那 28px 余量本来就含了它
         #    （QSS 实测 10px），再加一次弹层只会更宽 —— 用户点名"太宽"。
         view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        # ⛔ 超出行数上限时**滚动条自己会吃掉 10px**，上面那 28px 余量不够它。
+        #    实测（R36d）：13 条时容器仍 111，文字区从 55 掉到 45
+        #    ⇒「未选择」(51) 又被 elide 成「未…」。这里在**只有出滚动条时**
+        #    补回这一列，常规（≤8 条）场景宽度完全不受影响。
+        if self.count() > _POPUP_MAX_ROWS:
+            need += 10
         view.setMinimumWidth(max(self.width(), need))
-
-    def _animate_popup_open(self) -> None:
-        """起展开动画 —— **推迟到下一轮事件循环**再真正开跑。
-
-        为什么必须延后一拍：``super().showPopup()`` 返回时 Qt 还没把弹层放到最终
-        位置 —— 空间不够要翻到控件上方、当前项要跟控件对齐，这些都是随后才调整的。
-        此刻读到的 geometry 是旧位置，据此既会判错朝上/朝下，动画推的分帧几何又会
-        和 Qt 的定位互相打架（实测数据位那个下拉：动画按朝下长、Qt 同时把它往上方
-        挪，看着就是"打开方向跟别的下拉不一样"）。延后一个事件循环，读到的就是
-        最终位置，方向判断与动画就都对齐了。
-        """
-        QTimer.singleShot(0, self._start_popup_anim)
 
     def _popup_row_metrics(self) -> tuple[int, int]:
         """弹层的 (单行高, 除行以外的一圈高度)。
@@ -1847,7 +2085,7 @@ class ChevronComboBox(QComboBox):
     def _popup_place(self, size=None) -> tuple[QRect, bool]:
         """算出弹层**该在哪**（尺寸沿用 Qt 算好的，只改位置）。
 
-        ``size`` 给了就按这个尺寸算（不读容器当前几何）—— 供 ``_start_popup_anim``
+        ``size`` 给了就按这个尺寸算（不读容器当前几何）—— 供 ``_popup_settle``
         用：那里容器已经缩到起始高度，读当前几何会量到"矮条"。
 
         规则只有一条：**贴控件下方展开**；下方实在放不下（底栏那几个）才翻到
@@ -1896,89 +2134,16 @@ class ChevronComboBox(QComboBox):
         return QRect(x, above_y, width, self._snap_popup_rows(above_h)), False
                      # 翻到上方
 
-    def _start_popup_anim(self) -> None:
-        """弹层展开动画：从锚点一侧"展开"到完整高度（不再淡入）。
-
-        朝下开就从顶端往下长、朝上开就从底端往上长。150ms STANDARD 曲线，
-        和界面其它动效同一套节拍（ui_anim 的共享计时器，不另起 timer）。
-        中途被关掉就立刻还原，不再推帧。
-        ⚠️ 只做几何插值：opacity 恒 1.0，不再逐帧变透明度 —— 否则 DWM 对弹层
-        窗口每帧重新 alpha 合成，弹层会抽搐抖动（用户点名"选择动画在抽搐"）。
-        """
-        # ⚠️ 这里**不做"弹层还在不在"的守卫**：延后一拍时窗口还没被标成可见，
-        #    拿 isVisible() 当开关会把动画整个跳过（实测：七个下拉全都一帧到位）。
-        #    弹层真被关了的话，往隐藏窗口推几何也无害，收尾统一交给 hidePopup。
-        #    （下面那个 isVisible 分流是另一回事：不是"跳过动画"，而是"这条路上
-        #     补间根本画不出来"，见那段注释。）
-        container = self.view().window()
-        # ⛔ **不要**先把容器还原成满高再缩回去 —— 那一帧就是用户报的
-        #    「展开后还是会有闪烁」（2026-11-02 第六轮）。目标矩形（含尺寸）在
-        #    showPopup 里已经算好了：这里只按它的**尺寸**重算一次位置，容器几何
-        #    始终停在"起始高度"，一帧满高都不会出现。
-        if self._popup_target is not None:
-            target, below = self._popup_place(self._popup_target.size())
-        else:
-            target, below = self._popup_place()
-        self._popup_target = target
-        self._popup_below = below
-        # ⛔ 弹层窗口**还没映射**时不做补间 —— 补了也到不了屏幕。
-        #    实测（devtools/_probe_rx_lines_click.py，真实点击与程序化调用同结论）：
-        #    **可编辑**下拉（保留行数、波特率）的弹层容器 isVisible() 要到
-        #    100~160ms 才翻成 True，而这段补间只有 150ms —— 于是整段"25% 长到
-        #    100%"全作用在未映射窗口上，Paint 事件只有首帧和末帧（实测 6 次），
-        #    屏幕上是 Qt 自己摆的那一版：12 行满高 176x354 翻在控件上方 y=260，
-        #    150ms 后才"啪"地跳到 176x286@651（控件在 y=613）。
-        #    不可编辑的下拉（停止位/数据位/校验位…）展开那一刻 isVisible() 就是
-        #    True，补间照旧一帧不落 —— 所以这里只按"当前可见性"分流，不改动画本身。
-        #    未映射时直接把容器摆到目标矩形：窗口映射出来的第一帧就是对的，
-        #    不会出现"先在错误位置闪满高、再跳回来"。
-        if not container.isVisible():
-            if self._popup_tween is not None and self._popup_tween.running:
-                self._popup_tween.stop()      # 上一轮可能还没收尾，别让它接着推
-            container.setGeometry(target)
-            container.setWindowOpacity(1.0)
-            return
-        start_h = max(14, int(target.height() * 0.25))
-        if below:
-            container.setGeometry(target.x(), target.y(), target.width(), start_h)
-        else:
-            container.setGeometry(target.x(), target.y() + target.height() - start_h,
-                                  target.width(), start_h)
-        container.setWindowOpacity(1.0)
-        if self._popup_tween is None:
-            self._popup_tween = Tween(150, STANDARD, self._on_popup_anim,
-                                      parent=self)
-        self._popup_tween.start(0.0, 1.0, 150)
-
-    def _on_popup_anim(self, t: float) -> None:
-        # ⚠️ 这里**不做任何"弹层还在不在"的守卫**：第一帧 tick 是同步发的，
-        # 那一刻容器/view 的 isVisible() 都还没翻成 True，拿可见性当开关会把
-        # 动画在第一帧就整个叫停（实测踩过：波特率弹层永远停在收起态）。
-        # 弹层要是真被关了，往隐藏窗口推几何无害；收尾统一交给 hidePopup。
-        if self._popup_target is None:
-            return
-        container = self.view().window()
-        geo = self._popup_target
-        # 高度从**起始比例**长到满高（起始 25% 与 showPopup 里摆的那一帧对齐，
-        # 现在 opacity 恒 1.0，所以这一帧是"25% 高的不透明小条"，一眼可见、方向
-        # 一致、不会闪）。不再按 h*global_t 算（t=0 会把 37px 又缩回 14px，是一次
-        # "先缩一下再长"的反向位移，逐帧采样里看得很清楚）。
-        k = 0.25 + 0.75 * t
-        h = max(14, int(round(geo.height() * k)))
-        if self._popup_below:
-            container.setGeometry(geo.x(), geo.y(), geo.width(), h)
-        else:
-            container.setGeometry(geo.x(), geo.y() + geo.height() - h,
-                                  geo.width(), h)
-
     def hidePopup(self) -> None:
-        if self._popup_tween is not None and self._popup_tween.running:
-            self._popup_tween.stop()
+        # 这一关就作废所有在途的收尾校正（世代号 +1）。
+        # ⚠️ 必须在 super().hidePopup() **之前**：它内部可能触发事件，
+        #    那些事件里若又排了回调，序号已经晚了。
+        self._popup_seq += 1
         container = self.view().window()
         container.setWindowOpacity(1.0)
         super().hidePopup()
-        # ⛔ 还原满高必须放在**隐藏之后**：关之前还原会让弹层先闪一帧满高
-        #    （和展开方向同一个坑）。不还原的话下一次 showPopup 拿"当前几何"
+        # ⛔ 还原终态矩形必须放在**隐藏之后**：关之前还原会让弹层先闪一帧
+        #    （和"先缩再长"同一个坑）。不还原的话下一次 showPopup 拿"当前几何"
         #    当目标尺寸，弹层会越开越矮（复利式缩水）。
         if self._popup_target is not None:
             container.setGeometry(self._popup_target)

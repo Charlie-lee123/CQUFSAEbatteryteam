@@ -1230,12 +1230,12 @@ def check_animation_engine(app: QApplication) -> None:
         "退出忙碌后调度器还转着（静止必须零计时器）"
     dot.deleteLater()
 
-    # 8) 弹层展开方向：动画必须从**锚点那一侧**长，且与该弹层的实际落位一致。
-    #    用户 2026-10-15 报过两次弹层（先高亮方块、后展开方向），这条把它钉住：
-    #    · 落位在控件下方 → 从顶端往下长（y 不动、高度变大）
-    #    · 被 Qt 翻到控件上方 → 从底端往上长（底边不动）
-    #    ⚠️ 判方向要按**中心**比：Qt 把弹层顶对齐到控件顶，拿"弹层顶 vs 控件底"
-    #    判会一律判成朝上（这正是当时的 bug）。
+    # 8) 弹层**零位移** + 落在锚点下方。
+    #    用户 2026-12-01 第 15 次报障：「不要有移动，整个动画就只包含高斯模糊的
+    #    淡入和淡出」—— 旧的"从锚点那一侧长出来"（25%→满高的高度补间）已整段
+    #    删除，这条从"验方向"改成"验不动"：弹层可见期间矩形必须**只有一个值**。
+    #    ⛔ 别再按"必须有一帧比终态更矮"去写：那正是被用户否掉的规格；旧断言
+    #    （`shrinking` 非空）现在必然假挂。
     from PySide6.QtCore import QPoint
     from PySide6.QtWidgets import QWidget as _QWidget
     from ui_controls import ChevronComboBox
@@ -1249,29 +1249,22 @@ def check_animation_engine(app: QApplication) -> None:
     host.show()
     wait_for(app, lambda: host.isVisible(), timeout=2.0)
     combo.showPopup()
-    # 等"延后一拍"真正起动画：第一个生长帧
-    grows: list[tuple[int, int]] = []
-    deadline = time.monotonic() + 2.0
+    frames: list[tuple[int, int, int, int]] = []
+    deadline = time.monotonic() + 1.2
     while time.monotonic() < deadline:
         app.processEvents()
         g = combo.view().window().geometry()
-        grows.append((g.y(), g.height()))
-        if len(grows) >= 3 and grows[-1][1] < g.height():
-            break
+        frames.append((g.x(), g.y(), g.width(), g.height()))
         time.sleep(0.005)
-    final = combo.view().window().geometry()
-    anchor_center = combo.mapToGlobal(QPoint(0, combo.height() // 2)).y()
-    below = (final.y() + final.height() / 2) >= anchor_center
-    shrinking = [f for f in grows if f[1] < final.height()]
-    assert shrinking, f"弹层没有从半高开始生长（帧全满高）: {grows[:4]}"
-    first = shrinking[0]
-    if below:
-        assert first[0] == final.y(), \
-            f"弹层落在控件下方，却从底端往上长：{first} → ({final.y()},{final.height()})"
-    else:
-        assert first[0] + first[1] == final.y() + final.height(), \
-            f"弹层落在控件上方，却从顶端往下长：{first} → ({final.y()},{final.height()})"
     combo.hidePopup()
+    rects = set(frames)
+    assert len(rects) == 1, (
+        f"弹层在可见期间动了：出现过 {len(rects)} 种矩形 {sorted(rects)[:6]}"
+        "（零位移，必须自始至终同一个矩形）")
+    final = frames[0]
+    anchor_center = combo.mapToGlobal(QPoint(0, combo.height() // 2)).y()
+    assert (final[1] + final[3] / 2) >= anchor_center, \
+        f"弹层没落在控件下方：{final} vs 锚点中心 {anchor_center}"
     host.close()
     host.deleteLater()
     app.processEvents()
@@ -5094,30 +5087,28 @@ def check_config_parity_clock(app: QApplication) -> None:
         _pc = window.cmb_stopbits
         _pc.showPopup()
         _win = _pc.view().window()
-        # 同步起始态：showPopup 刚返回时应当是**收起**的（约 1/4 高、半透明），
-        # 之后再逐帧长到全高。⚠️ 不能在 processEvents 之后量中间高度 —— 一轮
-        # 事件循环能消化掉大半段动画（弹层每帧都是半透明重绘，单帧不便宜），
-        # 机器一快断言点就飘（实测 2 次事件后已经到 73/134）。
-        # ⚠️ 动画是**延后一拍**才起跑的（Qt 先定位弹层，随后才轮到我们展开，
-        #    见 ui_controls._animate_popup_open 的说明）——直接取起始高会取到
-        #    Qt 定完位的满高，误判成"没有动画"。所以先泵几拍等它起跑，
-        #    记录整个过程中的最小高度，再等到长满。
-        _h_start = _win.height()
+        # ⛔⛔ 第十五轮（用户 2026-12-01 第 15 次报障「不要有移动，整个动画就只
+        #    包含高斯模糊的淡入和淡出」）：弹层**零位移** —— 一出现就是终态矩形，
+        #    高度在它可见的整段时间里必须**只有一个值**。
+        #    ⚠️ 旧断言是反的（`_h_start <= _h_full * 0.5`：要求"从 1/4 高长到
+        #    全高"），它正是那条被用户否掉的规格，别再改回去。
+        #    ⚠️ 采样必须覆盖**整个可见期**，不能只看第一拍：真正的位移往往发生
+        #    在 Qt 定完位之后的那一两拍（旧实现的"先缩一下再长"就在那儿）。
+        _heights = set()
         for _ in range(400):
             app.processEvents()
             if not _pc.view().isVisible():
                 break
-            _h_start = min(_h_start, _win.height())
+            _heights.add(_win.height())
             time.sleep(0.003)
-        _h_full = max(_win.height(), _h_start)
         _pc.hidePopup()
         for _ in range(8):
             app.processEvents()
-        assert _h_start <= _h_full * 0.5, \
-            (f"弹层没有展开动画：起始高 {_h_start} / 完整高 {_h_full}"
-             "（应从收起态长到全高）")
-        assert _h_full > _h_start + 20, \
-            f"弹层没有展开：完整高 {_h_full} / 起始高 {_h_start}"
+        assert len(_heights) == 1, (
+            f"弹层在可见期间动了：出现过 {sorted(_heights)} 这些高度"
+            "（零位移，必须自始至终只有一个高度）")
+        _h_full = _heights.pop()
+        assert _h_full > 20, f"弹层高度异常：{_h_full}"
 
         # 3) 接收区右上角的实时时钟：格式、归属、会走
         import re

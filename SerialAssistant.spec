@@ -184,14 +184,27 @@ a = Analysis(
 #    无条件收进来，光在 excludes 里点名 Python 子包不会带走这些 C 扩展。
 #    产品只用 core/linalg；random 整组 + fft 的 C 扩展从不加载（实测见 excludes
 #    注释）。按路径前缀滤，兼容 cp312 等 ABI 后缀变化。
+# ⛔⛔ OpenBLAS / msvcp140 **不能滤**：见上面 _NUMPY_DROP_BIN_PREFIXES 里的实测反证
+#    （_multiarray_umath 加载期硬依赖，删了 import numpy 就崩）。
 _NUMPY_DROP_BIN_PREFIXES = (
     'numpy/fft/_pocketfft_umath',
     'numpy/random/',
+    # ⛔⛔⛔ 2026-12-02 实测反证（v3.0 瘦身轮）：
+    #    「两处点积已改成逐元素乘加归约」**并不足以**让 OpenBLAS 变成可删项。
+    #    numpy 2.5.4 的 ``_multiarray_umath`` 在 DLL 加载期就硬依赖
+    #    ``libscipy_openblas64_*.dll`` —— 把 numpy.libs 下这两个 DLL 改名后，
+    #    连 ``import numpy`` 都直接 ImportError: DLL load failed while importing
+    #    _multiarray_umath（本机 .venv 实测，Python 3.12 / numpy 2.5.4）。
+    #    也就是说：只要产品用 numpy（ui_settings 车号毛玻璃 + splash_motion 开屏
+    #    高斯 + ui_perf_mode 性能模式，都是真调用点），这两个 DLL 就必须留。
+    #    ⛔ 别再往这里加 openblas / msvcp140，那不是省体积，是打包出一个必崩的 exe。
+    #    （exe 体积真要再降，只能走"去掉 numpy 依赖、自己写 C 卷积"的路，属另案。）
+    'numpy/_core/_multiarray_tests',       # 62KB，numpy 自身与产品均不调用
 )
 
 
 def _drop_numpy_binary(path: str) -> bool:
-    """只滤 numpy 未被产品使用的 C 扩展；core / OpenBLAS / linalg 全部保留。"""
+    """只滤 numpy 未被产品使用的 C 扩展；core / linalg 全部保留。"""
     normalized = str(path).replace('\\', '/').lower()
     return any(normalized.startswith(p) for p in _NUMPY_DROP_BIN_PREFIXES)
 

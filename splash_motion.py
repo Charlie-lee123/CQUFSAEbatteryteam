@@ -44,7 +44,7 @@ QSettings 里的 choice 静默漂移（见 splash_anim）。
 - 清晰档位图宽度 ``_clear_w`` 按**屏幕逻辑高**动态算：保证任意 t 的 ``bmp_w``
   ≤ ``bmp_w_max``，绘制时只会**缩小**不会放大（od45 固定 1600 在 1080p 放大
   1.49×、4K 放大 2.97×，清晰段糊）。
-- 模糊半径用**屏幕逻辑空间常量** ``SIGMA_SCREEN=18.0``：不同机型屏幕上模糊
+- 模糊半径用**屏幕逻辑空间参数** ``MotionSpec.sigma_screen=18.0``：不同机型屏幕上模糊
   半径恒定 18 逻辑 px。高斯在**缩小的固定工作分辨率** ``_blur_w``（clamp
   [450,1200]，与 dpr 无关）上算，算完**升回全分辨率**再缓存 —— 播放期 1:1
   画出 = 真模糊、零放大（od46 修正：旧实现直接拿低位图放大，看着像降分辨率）。
@@ -188,35 +188,14 @@ SPEC_PLANA = MotionSpec(                        # planA：去落点 + 停留 0.2
 )
 
 # ---- 兼容别名（od45 的模块级常量 → 单一真值源 SPEC_PLANB）------------------
-# 历史 devtools 探针（如 devtools/_check_land.py）读 sm._INK_LEFT / sm.T_TOTAL，
-# 保留这些名字指向 SPEC_PLANB，避免 import 期炸掉；**方法内部一律读 self._spec**。
+# 历史 devtools 探针（如 devtools/_check_land.py）仍读 sm._INK_LEFT /
+# sm._INK_TOP / sm._INK_H_FRAC / sm.T_TOTAL，extract_motion_track.py 读
+# sm.LOCKUP_ASPECT。只保留这 5 个确有消费者的名字；**方法内部一律读 self._spec**。
 LOCKUP_ASPECT = SPEC_PLANB.lockup_aspect
 _INK_LEFT = SPEC_PLANB.ink_left
 _INK_TOP = SPEC_PLANB.ink_top
-_INK_W_FRAC = SPEC_PLANB.ink_w_frac
 _INK_H_FRAC = SPEC_PLANB.ink_h_frac
-_DIVIDER_X = SPEC_PLANB.divider_x
-_DIVIDER_Y = SPEC_PLANB.divider_y
-_DIVIDER_W = SPEC_PLANB.divider_w
-_DIVIDER_H = SPEC_PLANB.divider_h
-_TEXT_CLIP0 = SPEC_PLANB.text_clip0
-_H0 = SPEC_PLANB.h0
-_H1 = SPEC_PLANB.h1
-_X1 = SPEC_PLANB.x1
-_SIGMA0 = SPEC_PLANB.sigma0
-T_BLANK_END = SPEC_PLANB.t_blank_end
-T_FADE_END = SPEC_PLANB.t_fade_end
-T_MARK_END = SPEC_PLANB.t_mark_end
-T_TEXT_END = SPEC_PLANB.t_text_end
-T_LINE_MS = SPEC_PLANB.t_line_ms
-T_HOLD_END = SPEC_PLANB.t_hold_end
-T_LAND_END = SPEC_PLANB.t_land_end
 T_TOTAL = SPEC_PLANB.t_total
-SIGMA_SCREEN = SPEC_PLANB.sigma_screen
-# od45 的固定档位宽：播放期已不用（改读 self._clear_w / self._blur_w），
-# 只作为「__init__ 未给屏幕尺寸时」的回退与历史兼容。
-_BLUR_PX = 450
-_CLEAR_PX = 1600
 
 
 def _ease_in_out_cubic(x: float) -> float:
@@ -294,7 +273,7 @@ def _gaussian(pix, sigma):
     ⛔ 之前用 cv2 只为这一句话，代价是 41.5MB（cv2.pyd 29.1 + ffmpeg 12.4），
     是 onefile 冷启动慢的主因；用户 2026-11-04「可以砍掉，planA 以后也重写」。
     scipy 也不能引（~30MB，会把砍 cv2 省下的体积吐回去）。
-    可分离卷积：水平一遍、垂直一遍，用滑动窗口视图 + einsum 做**向量化**
+    可分离卷积：水平一遍、垂直一遍，用滑动窗口视图 + 逐元素乘加归约做**向量化**
     （无 Python 级 kernel 循环）。原 Python 循环版在 13 档 × 793×150 图上
     实测 ~819ms，向量化后 ~60ms，且仍在 __init__ 同步预热能接受。
 
@@ -333,20 +312,30 @@ def _gaussian(pix, sigma):
         kern /= kern.sum()
         k = kern.shape[0]
         # 水平：pad 边缘 → sliding_window_view 把窗口轴放**最后** → (h,w,4,k)
-        # ⚠️ 逐通道 np.dot 而不是 np.einsum("hwck,k->hwc")：水平滑动窗口在
-        #    axis=1 上 stride 不连续，einsum 实测 16.8ms，dot 只要 7.7ms
-        #    （结果 np.allclose 一致）；垂直连续，dot 同样不吃亏。
+        # ⛔ 不用 np.dot / np.einsum：两者会拉起 OpenBLAS（包体 +8~9MB、冷启动变慢）。
+        #    改成逐元素乘加 + sum(axis=-1)，走 numpy umath；窗口轴在末尾时
+        #    sum(axis=-1) 才对，结果 np.allclose 一致（实测 rtol=1e-5/atol=1e-5）。
         hp = np.pad(arr, ((0, 0), (r, r), (0, 0)), mode="edge")
         sw = sliding_window_view(hp, k, axis=1)
         horiz = np.empty((h, w, 4), dtype=np.float32)
         for c in range(4):
-            horiz[:, :, c] = np.dot(sw[:, :, c, :], kern)
+            horiz[:, :, c] = (sw[:, :, c, :] * kern).sum(axis=-1)
         # 垂直：同理 (h,w,4,k) → (h,w,4)
         vp = np.pad(horiz, ((r, r), (0, 0), (0, 0)), mode="edge")
         sv = sliding_window_view(vp, k, axis=0)
         out = np.empty((h, w, 4), dtype=np.float32)
         for c in range(4):
-            out[:, :, c] = np.dot(sv[:, :, c, :], kern)
+            out[:, :, c] = (sv[:, :, c, :] * kern).sum(axis=-1)
+        # ⛔⛔ 保持 ``astype()`` 截断（**不要**改成 +0.5 四舍五入）。2026-12-02 实测：
+        #    核在 float32 下归一化后总和是 1.0000000480（+4.8e-08），所以一整片
+        #    alpha=255 的像素卷出来是 255.000012~255.00003，截断成 **254**。
+        #    看着像个 bug（整幅图掉 1 级 alpha），但：
+        #    ① 254/255 = 99.6% 不透明，肉眼不可见；
+        #    ② 这是**旧版一直如此**的行为（原 np.dot 版本同样截断成 254），
+        #       本轮是"瘦身"轮，不许顺手改观感；
+        #    ③ 一旦改成四舍五入，**63% 的像素整体 +1 级**（全图变亮 0.5 级），
+        #       那才是真的改了观感，而且是最难被用户接受的那种"整片色差"。
+        #    ⛔ 要修就在专门的"图像精度"任务里连 alpha 一起系统性修，别混在瘦身里。
         res = np.clip(out, 0.0, 255.0).astype(np.uint8)
         if as_array:
             return res
@@ -428,7 +417,7 @@ class MotionRenderer:
         _per = _phys_w * _phys_h * 4.0
         self._sigma_n = max(3, min(13, int(_BLUR_CACHE_BUDGET / max(1.0, _per))))
         # 模糊半径：屏幕逻辑空间常量 → 换算成模糊位图空间。
-        # sigma_bitmap(step) = step * SIGMA_SCREEN * _blur_w / bmp_w_max
+        # sigma_bitmap(step) = step * self._spec.sigma_screen * _blur_w / bmp_w_max
         # 这样不同机型屏幕上模糊半径恒为 18 逻辑 px。
 
         # 字标渲染缓存按档位预热（13 个模糊档 + 清晰档 + 淡出模糊图）。

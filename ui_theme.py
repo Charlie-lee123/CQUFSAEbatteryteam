@@ -1082,6 +1082,39 @@ QScrollArea > QWidget > QWidget {
     background: transparent;
 }
 
+/* ⛔⛔⛔ **设置面板那块滚动区必须不透明**（2026-12-02 第 20 次报障根治）。
+   别照着上面两条把它改回 transparent —— 那会重新打开车号转场的两个老毛病。
+
+   机理（真机逐帧取证 `devtools/_probe_r68_veh_lastframe.py` 实测）：
+   切车号时 `ui_settings._VehRegionBlur`（`QGraphicsBlurEffect` 子类）是挂在
+   这块滚动区的 **viewport** 上的。只要 effect 挂着，Qt 就把 viewport 整棵子树
+   渲进一张**带 alpha 的离屏位图**再合成回来；而带 alpha 的离屏目标上，文字的
+   抗锯齿算法和直接画到窗口上**不是同一套**（次像素/灰度之别）。实测同一份
+   内容「离屏往返」与「直画」差 **28395 px / 最大通道差 50**，且 83% 的差异
+   落在字形笔画边缘。
+
+   于是用户看到两件事（他分别报成两条）：
+     · 「旧动画残留」—— 淡出那 1.5 秒里这块区域的文字质感与面板其它地方
+       不一致，圆角区**以上**那条本该绝对静止的带也跟着变（实测最多 2987 px，
+       严格跟随 effect 生命周期：挂上就非 0、拆掉立刻 0）；
+     · 「最后一帧闪/跳」—— 拆 effect 那一拍整块换回直画，实测 1/3 概率整片
+       变 25471 px。
+
+   ⛔ 为什么以前一直没测出来：探针用 `QWidget.grab()` 做等值断言，而 `grab()`
+     本身也走离屏位图、也是同一套抗锯齿 —— 两边当然恒等，那个「0 px」是假证据。
+
+   ✅ 补成不透明的 `@surface@`（= `QDialog` 自己的底色，纯色）之后：画出来的
+     **结果逐像素不变**（同一色画在同一色上），但离屏目标不再带 alpha，抗锯齿
+     与直画一致 ⇒ 取证实测离屏往返差从 28395 px 直接归零（0 px / max 0），
+     r≈1 以下每一档、以及拆 effect 那一拍，屏幕上都与直画完全一致。
+   ⚠️ 只给设置面板这一处（`#settingsScroll` / `#settingsBody`）开口子，别把
+     上面两条全局 transparent 删掉：主窗接收区、监控页的滚动区还靠它们。 */
+QScrollArea#settingsScroll,
+QScrollArea#settingsScroll > QWidget#qt_scrollarea_viewport,
+QWidget#settingsBody {
+    background: @surface@;
+}
+
 QMessageBox {
     background: @surface@;
 }

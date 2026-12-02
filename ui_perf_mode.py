@@ -52,13 +52,13 @@ def _gaussian(arr, sigma: float):
     kernel /= kernel.sum()
 
     # ⛔ 窗口轴追加在**末尾**：窗口长度 L 时 shape 是 (h, w, 4, L)，
-    #    所以 einsum 必须是 "hwck,k->hwc"（写成 "hwkc,k->hwc" 会抛 ValueError）。
+    #    所以归约轴必须是 axis=-1（写成 axis=-2 会把通道轴糊掉）。
+    # ⛔ 不用 np.einsum / np.dot：两者会拉起 OpenBLAS（包体 +8~9MB）；改成
+    #    逐元素乘加 + sum(axis=-1) 走 numpy umath，结果 np.allclose 一致。
     pad = np.pad(arr, ((0, 0), (radius, radius), (0, 0)), mode="edge")
-    out = np.einsum("hwck,k->hwc",
-                    sliding_window_view(pad, 2 * radius + 1, axis=1), kernel)
+    out = (sliding_window_view(pad, 2 * radius + 1, axis=1) * kernel).sum(axis=-1)
     pad = np.pad(out, ((radius, radius), (0, 0), (0, 0)), mode="edge")
-    out = np.einsum("hwck,k->hwc",
-                    sliding_window_view(pad, 2 * radius + 1, axis=0), kernel)
+    out = (sliding_window_view(pad, 2 * radius + 1, axis=0) * kernel).sum(axis=-1)
     return out
 
 

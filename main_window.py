@@ -7350,15 +7350,51 @@ class MainWindow(QMainWindow):
         if new_text == orig_text:
             return False
         self._clear_alert_highlight()
-        # 2026-11-02 用户：「选择车辆之后刷新数据也不要闪，也要有动画」——
-        # 整篇文字一帧内换掉，长文档上肉眼就是硬切。复用回放那条交叉淡入（_RxShot）：
-        # ①先把当前画面抓成快照盖上去；②换文本；③把第一帧重排当场画掉；④旧画面淡出。
-        # ⛔ 顺序不能反（见 _enter_replay 的注释：先改文本再抓图，新内容会直接亮出来）。
-        shot = self._grab_rx_shot()
-        self._show_rx_shot(shot)
+        # ⛔⛔⛔ **这里不许再放位图快照交叉溶解**（2026-12-01 第 19 次报障）。
+        #
+        # 原实现（2026-11-02 加的）是：`_grab_rx_shot()` 抓一张旧画面位图 →
+        # `_show_rx_shot()` 盖在接收区 viewport 上 → 换文本 → `_settle_rx_layout()`
+        # → `_fade_rx_shot()` 用 `_RX_XFADE_MS` 把那张**旧图**淡掉。
+        # 那是**位图覆盖层**那一代的做法，和车号数据区早就换成的
+        # `QGraphicsBlurEffect`（同一份真实内容的空间模糊）不是一回事。
+        #
+        # 它为什么必须删（真机探针 `devtools/_probe_r65_rxshot.py` 实测）：
+        #   · 本函数由 `_schedule_vehicle_relayout()` 在切车号后 **200ms** 触发，
+        #     而车号那套高斯模糊要跑 **1500ms** ⇒ 模糊还在半途，主窗接收区
+        #     又自己淡了一次（实测 `_rx_shot` 在 t=228ms 亮起、α 1.0→0.0 到
+        #     t=395ms）⇒ 用户原话「动画运行的时候背景还有残留动画」。
+        #   · 用户 2026-12-01 点名这就是「重构之前那个动画，没有删除干净」。
+        # ⇒ 现在改成**同步换文本 + 当场重绘**，一次到位，不放任何覆盖层、不补间。
+        #
+        # ⛔ 覆盖层本身（`_RxShot` / `_grab_rx_shot` / `_show_rx_shot` /
+        #    `_fade_rx_shot`）**保留**：回放进/出（`_enter_replay` /
+        #    `_exit_replay`）还在用它做整篇换卷的过渡，那是另一条链路。
         box.blockSignals(True)
         box.setPlainText(new_text)
         box.blockSignals(False)
+        # 段状态机按重排后的全文重新走一遍，下一帧的时间戳判据才准
+        state = SECTION_OTHER
+        for line in new_text.split("\n"):
+            state = section_of(line, state)
+        self._align_section = state
+        self._rx_highlighter.refresh()
+        # ⛔⛔⛔ 还原光标/滚动之前，必须先把**文档排版**跑完，但**不要重绘**
+        #    （2026-12-01 第 19 次报障「切换车号完成后车辆数据还是会跳动一下」）。
+        #
+        #    两个坑，必须这个顺序才都躲开：
+        #      ① `setPlainText()` 之后排版是**惰性**的，`bar.maximum()` 还是上一份
+        #         文档的值。照旧值 `setValue()`、等真排版落定后会被二次夹位 ——
+        #         探针实测滚动值 50 → 70，屏幕上一整片数据"跳一下"。
+        #      ② 反过来"先 `_settle_rx_layout()` 重绘、再设滚动"更糟：
+        #         `setPlainText()` 已经把滚动条打回 0，那一帧重绘会把**文档顶部**
+        #         亮出来，紧接着再跳到真实位置 = 肉眼一次明显跳动。
+        #    ⇒ 先用 `documentLayout().documentSize()` 把排版跑完（只算不画，
+        #       `documentSizeChanged` 会顺带把滚动条 range 更新到终值），
+        #       再还原光标/滚动，最后才 `_settle_rx_layout()` 一次性重绘。
+        try:
+            box.document().documentLayout().documentSize()
+        except (AttributeError, RuntimeError):
+            pass
         # 光标/选区按字符偏移还原（内容长度可能变，夹到新长度内）
         limit = len(new_text)
         restored = box.textCursor()
@@ -7370,16 +7406,8 @@ class MainWindow(QMainWindow):
             bar.setValue(bar.maximum())
         else:
             bar.setValue(min(scroll, bar.maximum()))
-        # 段状态机按重排后的全文重新走一遍，下一帧的时间戳判据才准
-        state = SECTION_OTHER
-        for line in new_text.split("\n"):
-            state = section_of(line, state)
-        self._align_section = state
-        self._rx_highlighter.refresh()
-        # 快照盖着时把"塞完新排版后的第一帧重排+绘制"当场付掉，再淡出旧画面 ——
-        # 否则那次重绘会落在补间起跑之后、把动画堵成台阶（同 _enter_replay）。
+        # 位置都摆好了，再一次性把这一帧画掉（同步，不留中间态）
         self._settle_rx_layout()
-        self._fade_rx_shot()
         return True
 
     def _export_profile_now(self, hints: dict | None = None) -> tuple:
@@ -7545,8 +7573,10 @@ class MainWindow(QMainWindow):
         if lines:
             self._rx_prev_line = lines[-1]
         # 落盘那份用**同一个 prev 起点**再跑一遍空行规则，保证除了时间戳行
-        # 之外，格式与屏上逐行一致。
-        history_display = "\n".join(
+        # 之外，格式与屏上逐行一致。⛔ shown == stamped 时两次输入完全相同、
+        # 输出必然相同，直接复用 display（绝大多数帧），别白跑第二遍；
+        # shown != stamped（时间戳勾选差异）时仍必须重跑，不能简化掉。
+        history_display = display if shown == stamped else "\n".join(
             gap_lines(stamped.split("\n"), prev=prev_line))
         # ⛔ 历史接收数据在**收到数据这一刻**就记，不等"显示"。
         #    以前 feed 挂在 _flush_rx_display 上：暂停期间数据只进 _paused_frames
@@ -9376,7 +9406,7 @@ class MainWindow(QMainWindow):
                     ekf = soc_ekf.SocEKF4(self._soc_cfg)
                 except Exception:                  # noqa: BLE001
                     import traceback
-                    app_log.error("四状态 EKF 初始化失败，回退原算法: "
+                    app_log.error("四状态EKF算法 初始化失败，回退原算法: "
                                   + traceback.format_exc(limit=2))
                     ekf = None
             self._soc_est = soc_est.SocEstimator(self._soc_cfg, ekf=ekf)
@@ -10379,7 +10409,7 @@ class MainWindow(QMainWindow):
             self._init_soc()
             self._schedule_place_soc()
             app_log.info("SOC 算法已切换为 " +
-                         ("四状态 EKF" if bool(customization.get("soc_ekf4"))
+                         ("四状态EKF算法" if bool(customization.get("soc_ekf4"))
                           else "固定增益融合"))
         if "soc_source" in custom_changes:
             # 只换「读哪个数」：估算 / 积分 / 零漂一行没动（见 _refresh_soc_now）

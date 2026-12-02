@@ -62,8 +62,6 @@ from dataclasses import dataclass
 from soc_est import (OCV_TABLE, SocCfg, ocv_from_soc, slope_at, soc_from_ocv,
                      CHARGE_EFF_DEFAULT)
 
-__all__ = ["EkfParams", "EkfStep", "SocEKF4"]
-
 # ---------------------------------------------------------------- 保护常量
 _P_MIN = 1e-12             # P 对角下限
 _P_MAX = 1e2               # P 对角上限
