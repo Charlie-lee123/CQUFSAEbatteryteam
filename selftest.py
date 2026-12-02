@@ -2242,6 +2242,126 @@ def check_mcp_payload(app: QApplication) -> None:
     assert hasattr(SettingsDialog, "_copy_mcp_payload"), "设置面板缺少 MCP 复制入口"
 
 
+def check_mcp_serve(app: QApplication) -> None:
+    """MCP 能力服务（exe 自带，``--mcp-serve``）：真跑一遍协议，不看字符串。
+
+    为什么必须有这条（用户 2026-12-02）：「没有修改exe的话那下载exe能不能用到
+    这个MCP的全部功能呢」—— 答案曾经是**不能**：``capability_api`` 不在包里，
+    而且独立 MCP venv 里没有 PySide6，``rx_store`` import 直接失败。
+    所以这条检查的核心不是"代码在不在"，而是：
+
+      ① ``mcp_stdio`` 真的能把 32 个工具列出来；
+      ② ``tools/call`` 真的能读到数据（``total_frames`` 是数字）；
+      ③ ``mcp_bridge`` 给客户端的 config 里，命令就是**一个可执行的 exe**，
+         参数正好是 ``--mcp-serve``（不是一串占位符、不是 python 脚本路径）。
+
+    ⛔ 这里用**子进程**跑真协议而不是在本进程里调 serve()：serve() 会阻塞读
+       stdin，在自测进程里跑会把整个自测挂死。子进程还有个额外好处 —— 它验证
+       的是"客户端拉起 exe 时到底看到什么"，和线上路径完全一致。
+    """
+    import os
+    import subprocess as _sp
+
+    import mcp_bridge
+    import mcp_stdio
+
+    # ---- ① 工具清单：直接调模块里的转换函数（不发 IO，纯数据）----
+    import capability_api
+
+    tools = mcp_stdio._tool_specs(capability_api)
+    assert len(tools) == 32, f"工具数应为 32，实际 {len(tools)}"
+    names = {t["name"] for t in tools}
+    for want in ("rx_latest_rounds", "rx_round_detail", "rx_range",
+                 "rx_diagnose"):
+        assert want in names, f"缺能力 {want}"
+    for tool in tools:
+        assert tool["inputSchema"]["type"] == "object", tool["name"]
+        assert isinstance(tool["description"], str) and tool["description"], \
+            f"{tool['name']} 缺描述（客户端里会显示成空白）"
+
+    # ---- ② 真跑协议：子进程 + 管道，走 initialize → tools/list → tools/call ----
+    # 用 `-c` 而不是 `-m`：mcp_stdio.py 在仓库根，`python mcp_stdio.py` 也可，
+    # 但 `-c` 能把三件事串在一次进程里，起停只付一次 import 成本。
+    script = (
+        "import json,sys;"
+        "sys.path.insert(0, %r);"
+        "import mcp_stdio;"
+        "sys.exit(mcp_stdio.serve())"
+    ) % os.path.dirname(os.path.abspath(__file__))
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+         "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                    "clientInfo": {"name": "selftest", "version": "0"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+         "params": {"name": "rx_latest_rounds",
+                    "arguments": {"limit": 1}}},
+    ]
+    payload = "".join(json.dumps(r, ensure_ascii=False) + "\n"
+                      for r in requests)
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"      # 别让子进程按 GBK 解 stdin
+    proc = _sp.run([sys.executable, "-c", script],
+                   input=payload.encode("utf-8"),
+                   capture_output=True, timeout=180, env=env)
+    assert proc.returncode == 0, (
+        f"mcp_stdio 退出码 {proc.returncode}\n"
+        f"stderr: {proc.stderr.decode('utf-8', 'replace')[-800:]}")
+
+    replies = {}
+    for line in proc.stdout.decode("utf-8", "replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        assert "\r" not in line, "stdout 里出现了 \\r —— 客户端会解析失败"
+        msg = json.loads(line)          # 解析失败本身就是断言：必须是纯 JSON 行
+        if msg.get("id") is not None:
+            replies[msg["id"]] = msg
+
+    assert set(replies) == {1, 2, 3}, f"响应 id 不全：{sorted(replies)}"
+    assert replies[1]["result"]["serverInfo"]["name"] == "serial-assistant"
+    listed = replies[2]["result"]["tools"]
+    assert len(listed) >= 32, f"protocol 里只列到 {len(listed)} 个工具"
+
+    call_result = replies[3]["result"]
+    assert call_result.get("isError") is False, call_result
+    data = json.loads(call_result["content"][0]["text"])
+    total = data.get("total_frames")
+    # ⛔ 0 帧不能算失败：这台机器可能就是没存过数据。要验的是"读到了真实数字"
+    #    （None 说明 app_log.init() 没生效 → rx_store 路径解析失败 → 静默 0）。
+    assert isinstance(total, int), (
+        f"total_frames 应该是 int（None 说明 app_log.init() 没生效）: {total!r}")
+    assert "rounds" in data, f"缺 rounds 字段：{list(data)}"
+    if data["rounds"]:            # 有数据就顺手钉一下每轮的字段形状
+        first = data["rounds"][0]
+        for key in ("ts", "modules", "raw"):
+            assert key in first, f"轮结构缺 {key}：{list(first)}"
+        assert isinstance(first["modules"], int), first["modules"]
+
+    # ---- ③ 交付面：客户端配置里必须是 exe + --mcp-serve ----
+    fields = mcp_bridge.capabilities_fields()
+    assert fields["name"] == mcp_bridge.CAPABILITIES_NAME, fields["name"]
+    assert fields["transport"] == "stdio", fields["transport"]
+    assert fields["args"] == ["--mcp-serve"], fields["args"]
+    command = fields["command"]
+    assert command.lower().endswith(".exe"), (
+        f"「命令」必须是 exe 绝对路径（否则用户还得装 python）：{command!r}")
+    assert os.path.isabs(command), f"必须是绝对路径：{command!r}"
+    assert fields["env"] == {}, fields["env"]
+
+    cfg = json.loads(mcp_bridge.capabilities_config_json())
+    entry = cfg["mcpServers"][mcp_bridge.CAPABILITIES_NAME]
+    assert entry["command"] == command, "复制出来的 JSON 与字段不一致"
+    assert entry["args"] == ["--mcp-serve"], entry["args"]
+
+    # 接入包必须把两个服务都讲到（否则 Agent 只会装那个需要 venv 的）
+    text = mcp_bridge.deploy_payload()
+    assert mcp_bridge.CAPABILITIES_NAME in text, "接入包没提到数据读取服务"
+    assert "--mcp-serve" in text, "接入包没给 --mcp-serve 的配置"
+    assert "32" in text, "接入包要说清能力服务有多少个工具"
+
+
 def check_installer_script(app: QApplication) -> None:
     """第 5 项：Inno Setup 安装脚本的关键约定必须齐全。
 
@@ -8653,6 +8773,9 @@ def check_layer_isolation() -> None:
         "soc_ekf": 1, "soc_profiles": 1, "ui_controls": 1, "ui_backdrop": 1,
         "ui_monitor": 1, "ui_perf_mode": 1, "dlc_host": 1, "drv_assist": 1,
         "mcp_bridge": 1, "capability_api": 1,
+        # mcp_stdio 是 exe 自带的 stdio 服务（--mcp-serve），只 import
+        # capability_api + 标准库，和 mcp_bridge 同层。
+        "mcp_stdio": 1,
         # L2
         "rx_store": 2, "ui_brand": 2, "ui_highlight": 2, "ui_surface": 2,
         "updater": 2, "vehicle_share": 2,
@@ -8905,6 +9028,7 @@ CHECKS = [
     ("会话数据库（SQLite）", check_session_store),
     ("协议脚本化（规则校验/试跑/热切换）", check_protocol_rules),
     ("MCP 接入入口", check_mcp_payload),
+    ("MCP 能力服务（exe 自带）", check_mcp_serve),
     ("安装包脚本", check_installer_script),
     ("历史接收数据", check_rx_history),
     ("历史数据回放", check_history_replay),
@@ -9173,6 +9297,7 @@ _CHANGED_MAP = {
     "version.py": ("自动更新模块", "安装包脚本"),
     "mcp_bridge.py": ("MCP",),
     "capability_api.py": ("MCP",),
+    "mcp_stdio.py": ("MCP",),
     "marks_model.py": ("v2.11 四功能", "定位最近异常"),
     "wake_lock.py": ("v2.11 四功能",),
     "soc_est.py": ("v2.11 四功能",),

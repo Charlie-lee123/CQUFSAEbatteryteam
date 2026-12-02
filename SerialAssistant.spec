@@ -120,7 +120,21 @@ a = Analysis(
                    #    之前把 unicodedata 排掉 → 冻结环境里 idna 加载失败 →
                    #    "LookupError: unknown encoding: idna"，所有 urllib 请求（索引拉取、
                    #    上传）全废。三者一起显式收进来，不再依赖动态探测。
-                   'encodings.idna', 'stringprep', 'unicodedata'],
+                   'encodings.idna', 'stringprep', 'unicodedata',
+                   # ---- 2026-12-02 MCP 能力服务（--mcp-serve）----
+                   # 用户：「下载 exe 能不能用到这个 MCP 的全部功能」。原来不能：
+                   # capability_api 只被 mcp/serial_assistant_capabilities.py 用，
+                   # 那个服务跑在独立 venv，而用户机器上没有那个 venv。
+                   # 现在让 exe 自己当宿主（mcp_stdio.py + main.py 的 --mcp-serve）。
+                   # ⛔ 这两个必须显式列：capability_api 只被
+                   #    mcp_stdio._module() / 函数内 import 引用，而 importlib
+                   #    用的是**字符串**，PyInstaller 静态分析一律看不到。
+                   #    实测 od206 的 PYZ（414 个模块）里这两个都不存在，
+                   #    而其余 11 个依赖（rx_store/customization/soc_* 等）
+                   #    已被主程序顺带收进来 —— 所以只补这两个。
+                   # ⛔ 别顺手加 mcp/serial_assistant_mcp.py 的依赖（serial、
+                   #    mcp SDK）：那是另一件事，用户仍按接入包自建 venv。
+                   'capability_api', 'mcp_stdio'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

@@ -306,11 +306,52 @@ SOC 数据来源 / 总电压来源、启动时最大化 / 最大化时保留任�
 
 ---
 
+## 后续更新（同一版本，未另立版本号）
+
+### 下载 exe 就能用全部 MCP 能力（零依赖）
+
+之前有个缺口：软件内置的 32 个「只读数据能力」只能被**自带 PySide6 的环境**
+调用，而独立的 MCP venv 里没有 PySide6 —— 实测会报
+`ModuleNotFoundError: No module named 'PySide6'`。也就是说，**只下载 exe 的人
+拿不到这些能力**，必须自己装 Python、装依赖、还得凑齐跨 venv 的路径。
+
+现在改成 **exe 自己当宿主**：新增 `--mcp-serve` 参数，让本程序以一个纯 stdio
+服务的方式运行（在 Qt 初始化之前就返回，不建窗口、不读主题、不初始化开屏）。
+所以客户端的配置就四行，**不需要 Python、不需要 pip、不需要 venv**：
+
+```json
+{
+  "mcpServers": {
+    "serial-assistant-capabilities": {
+      "command": "C:////Program Files////CQUFSAE串口助手////SerialAssistant.exe",
+      "args": ["--mcp-serve"],
+      "env": {}
+    }
+  }
+}
+```
+
+协议层是新文件 `mcp_stdio.py`：纯标准库手写的 JSON-RPC 2.0
+（MCP 的 stdio 传输就是「一行一个 JSON 对象」），因此不依赖 `mcp` SDK
+（那个包单独 3.1MB、带传递依赖约 30MB，打进 exe 不值当）。
+
+设置面板 →「MCP Service」→ 手动填写参数，现在分成**两组**：第一组就是这个
+零依赖的数据服务（路径已填成本机真实值，点「复制数据服务 JSON」直接用），
+第二组仍是需要 venv 的 9 工具串口服务。两者的接入说明也一起写进了复制出来的
+接入包里（第 5 步）。
+
+> 验证方式：拿新 exe 直接以 `--mcp-serve` 跑一次完整会话 —— 列出 32 个工具、
+> `rx_latest_rounds` 读到 174511 帧真实数据、`rx_diagnose` 返回阈值表与电芯统计、
+> stdout 每一行都是合法 JSON（协议通道没被污染）。旧包（od206）跑同样的会话
+> 会超时挂在 GUI 事件循环里 —— 证伪对照成立。
+
+---
+
 ## 校验值
 
 | 文件 | 大小 | SHA256 |
 |---|---|---|
-| `SerialAssistant.exe`（免安装） | 48,048,901 B | `9ff7a9ed8bab644ddd8fe735a2cb1622ece51bac209f056c11b6cc55185ce335` |
-| `SerialAssistant-setup-3.0.exe`（安装版） | 49,440,948 B | `bb538c5c16ab581ae3cb1f3e5f256c06a348c2c22bee94b4f34e3dc757ce3e14` |
+| `SerialAssistant.exe`（免安装） | 48,083,504 B | `d107261cdc84c01683bf1d76c221b6aec70d015794b03fe30fb525772f83c2ba` |
+| `SerialAssistant-setup-3.0.exe`（安装版） | 49,475,194 B | `eac72edec02d17676a0ca80356c05fddb473c44ad95144d7e80a9850af616c42` |
 
 软件内的自动更新会用上面的哈希校验下载内容；对不上会明确报错，不会静默装上坏包。

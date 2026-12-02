@@ -823,6 +823,10 @@ class McpManualDialog(QDialog):
     （名称 / 类型 / 命令 / 参数 / 环境变量），而软件原来只给"一整段丢给 Agent"的
     接入包 —— 手填的人还得自己从那段文字里抠路径。这里把每一项**单独一行、
     单独一个复制按钮**，照着填即可。
+
+    v3.0 起有**两个**服务（用户 2026-12-02：「下载 exe 能不能用到这个 MCP 的
+    全部功能」）：串口收发服务要 venv，数据读取服务**零依赖**（宿主就是本 exe）。
+    两者可同时配，所以各给一组字段、各给一个 JSON 复制按钮。
     """
 
     def __init__(self, scheme: str = "dark", parent: QWidget | None = None) -> None:
@@ -833,40 +837,70 @@ class McpManualDialog(QDialog):
         self.setModal(True)
         self.setMinimumWidth(620)
         self._scheme = scheme
+        # ⛔ ``_fields`` 必须保持是**串口收发服务**那一组：selftest 与
+        #    McpManualDialog 的既有断言都按它取值（见 check_mcp_manual ①）。
         self._fields = mcp_bridge.manual_fields()
+        self._cap_fields = mcp_bridge.capabilities_fields()
 
         root = QVBoxLayout(self)
         root.setContentsMargins(GAP + 6, GAP + 6, GAP + 6, GAP + 6)
         root.setSpacing(GAP)
 
-        tip = QLabel("照下面逐项填进客户端的「连接至自定义 MCP」对话框；"
+        tip = QLabel("本软件有两个互相独立的 MCP 服务，只配一个也行、都配也行；"
                      "每一项都能单独复制。")
         tip.setFont(ui_font(11))
         tip.setObjectName("groupCaption")
         tip.setWordWrap(True)
         root.addWidget(tip)
 
-        form = QFormLayout()
-        form.setSpacing(GAP)
-        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft
-                               | Qt.AlignmentFlag.AlignVCenter)
-        rows = (
+        # ---- ① 数据读取服务（零依赖，推荐先配它）----
+        cap_title = QLabel("①  数据读取服务 —— 零依赖，不用装任何东西")
+        cap_title.setFont(ui_font(11.5))
+        cap_title.setObjectName("groupCaption")
+        cap_title.setWordWrap(True)
+        root.addWidget(cap_title)
+
+        root.addLayout(self._form_for(self._cap_fields, (
+            ("名称", self._cap_fields["name"], "客户端里显示的名字，建议保持默认"),
+            ("类型", self._cap_fields["transport"], "stdio（由客户端拉起，不占端口）"),
+            ("命令", self._cap_fields["command"] or "SerialAssistant.exe",
+             "就填本程序自己的路径 —— 它同时充当 MCP 服务，不需要 python.exe"),
+            ("参数", " ".join(self._cap_fields["args"]),
+             "只有一条：--mcp-serve（让本程序以 stdio 服务方式运行）"),
+            ("环境变量", "", "不需要 —— 那个对话框里保持为空即可"),
+        )))
+
+        cap_note = QLabel("\n".join(self._cap_fields["notes"]))
+        cap_note.setFont(ui_font(10.5))
+        cap_note.setObjectName("groupCaption")
+        cap_note.setWordWrap(True)
+        root.addWidget(cap_note)
+
+        cap_row = QHBoxLayout()
+        cap_row.setSpacing(GAP)
+        self.btn_cap_json = InkButton("复制数据服务 JSON", variant="ghost")
+        self.btn_cap_json.setToolTip(
+            "这段直接可用（路径已填成本机真实值），粘进 mcp.json 即可")
+        self.btn_cap_json.clicked.connect(self._copy_cap_json)
+        cap_row.addWidget(self.btn_cap_json)
+        cap_row.addStretch(1)
+        root.addLayout(cap_row)
+
+        # ---- ② 串口收发服务（需要 venv）----
+        hw_title = QLabel("②  串口收发服务 —— 需要 Python + mcp/pyserial（第 1~4 步）")
+        hw_title.setFont(ui_font(11.5))
+        hw_title.setObjectName("groupCaption")
+        hw_title.setWordWrap(True)
+        root.addWidget(hw_title)
+
+        root.addLayout(self._form_for(self._fields, (
             ("名称", self._fields["name"], "客户端里显示的名字，随便改，但建议保持一致"),
             ("类型", self._fields["transport"], "本服务走 stdio（由客户端拉起，不占端口）"),
             ("命令", self._fields["command"] or "python",
              "装有 mcp + pyserial 的 python.exe 绝对路径"),
             ("参数", self._fields["args"][0], "服务脚本的绝对路径（点「+ 参数」逐条填，只有 1 条）"),
             ("环境变量", "", "本服务不需要环境变量 —— 那个对话框里保持为空即可"),
-        )
-        for label, value, tip_text in rows:
-            # ⛔ 必须用两参数 addRow(标签, 控件)：单参数那版控件会横跨两列，
-            #    标签列直接空掉（第一版就是这样，"名称/类型/命令"全没显示）。
-            lab = QLabel(label)
-            lab.setFont(ui_font(11.5))
-            lab.setObjectName("groupCaption")
-            lab.setMinimumWidth(58)
-            form.addRow(lab, self._manual_row(value, tip_text))
-        root.addLayout(form)
+        )))
 
         if self._fields["notes"]:
             note = QLabel("\n".join(self._fields["notes"]))
@@ -893,6 +927,26 @@ class McpManualDialog(QDialog):
         root.addLayout(row)
 
     # -- 内部 ------------------------------------------------------------
+
+    def _form_for(self, _fields: dict, rows) -> QFormLayout:
+        """把「名称/类型/命令/参数/环境变量」五行做进一张 QFormLayout。
+
+        抽出来的理由：v3.0 起有两个服务，两组的布局必须**完全一致**（否则用户
+        填完一組再看另一組会以为字段不一样）。``_fields`` 只为可读性保留。
+        """
+        form = QFormLayout()
+        form.setSpacing(GAP)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft
+                               | Qt.AlignmentFlag.AlignVCenter)
+        for label, value, tip_text in rows:
+            # ⛔ 必须用两参数 addRow(标签, 控件)：单参数那版控件会横跨两列，
+            #    标签列直接空掉（第一版就是这样，"名称/类型/命令"全没显示）。
+            lab = QLabel(label)
+            lab.setFont(ui_font(11.5))
+            lab.setObjectName("groupCaption")
+            lab.setMinimumWidth(58)
+            form.addRow(lab, self._manual_row(value, tip_text))
+        return form
 
     def _manual_row(self, value: str, tip_text: str):
         """一行：标签 + 只读取值框 + 复制按钮。值太长就中间省略，完整值在 tooltip。"""
@@ -959,6 +1013,15 @@ class McpManualDialog(QDialog):
         text = json.dumps(cfg, ensure_ascii=False, indent=2)
         _QGui.clipboard().setText(text)
         self._flash(self.btn_json, "✓ 已复制")
+
+    def _copy_cap_json(self) -> None:
+        """复制**数据读取服务**那段 JSON（路径已填成本机真实值，粘上就能用）。"""
+        import mcp_bridge
+
+        from PySide6.QtGui import QGuiApplication as _QGui  # noqa: N814 - 局部别名
+        text = mcp_bridge.capabilities_config_json()
+        _QGui.clipboard().setText(text)
+        self._flash(self.btn_cap_json, "✓ 已复制")
 
     def _re_export(self) -> None:
         import mcp_bridge

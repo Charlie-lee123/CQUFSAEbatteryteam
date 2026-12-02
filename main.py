@@ -26,6 +26,22 @@ def _aud(tag: str) -> None:
 
 _aud("start")  # 进程启动（main 模块被加载的最早时刻）
 
+# ---- MCP 能力服务（stdio）：**由 MCP 客户端直接拉起本 exe** ----------------
+# 条目：{"command": "<SerialAssistant.exe>", "args": ["--mcp-serve"]}
+# ⛔⛔ 必须放在**所有 Qt import 之前**，理由有三条，都踩过：
+#   ① stdout 是 JSON-RPC 协议通道。一旦走上 GUI 那条路（QApplication /
+#      ui_theme / main_window），任何一个模块级 print 都会让客户端解析失败，
+#      而且是"连上了但工具全部不可用"这种最难查的形态。
+#   ② 这条分支全程不建窗口、不读主题、不初始化开屏，纯数据服务。
+#   ③ 客户端拉起时用户看不到任何界面，慢 300ms 纯属浪费 —— 提前返回最省。
+# ⛔ 为什么要 exe 自己当宿主：capability_api 的 P1 能力要 PySide6 才 import 得动
+#    rx_store / customization，而独立 MCP venv 里没有 PySide6（实测报
+#    ModuleNotFoundError: No module named 'PySide6'）。exe 里两者都齐
+#    → 用户下载 exe 即零依赖拿到全部 32 个只读工具。
+if "--mcp-serve" in sys.argv:
+    import mcp_stdio
+    sys.exit(mcp_stdio.serve())
+
 # 软件版本号（发布 / 备份以它为准，git 上同时打同名 tag）。
 # 唯一出处是 version.py：main 一被 import 就会拉起 MainWindow，
 # 其它模块（如设置面板）要从 version.py 取，不能反向 import 这里。

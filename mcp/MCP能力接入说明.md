@@ -6,7 +6,39 @@
 
 ---
 
-## 1. 零安装启动（推荐，无需 pip install）
+## 1. 正式用法：让 exe 自己当宿主（零依赖，**推荐**）
+
+```json
+{
+  "mcpServers": {
+    "serial-assistant-capabilities": {
+      "command": "C:\\Program Files\\CQUFSAE串口助手\\SerialAssistant.exe",
+      "args": ["--mcp-serve"],
+      "env": {}
+    }
+  }
+}
+```
+
+就这样，不用装 Python、不用 pip、不用 venv。
+
+**为什么这条路成立**：exe 里本来就打包了 PySide6 和全部产品模块（`rx_store` /
+`customization` / `capability_api`），所以它自己就能回答这些查询；
+`--mcp-serve` 只是让它**改走 stdio 服务模式**——在 Qt 初始化之前就返回，
+不建窗口、不读主题、不初始化开屏。协议层是 `mcp_stdio.py`，纯标准库手写的
+JSON-RPC 2.0（MCP 的 stdio 传输就是「一行一个 JSON 对象」），所以不需要 `mcp` SDK。
+
+> 设置面板 →「MCP Service」→ 手动填写参数，第一组就是它，
+> 路径已填成本机真实值，点「复制数据服务 JSON」直接得到上面这段。
+
+⛔ **别再用"跨 venv 借 PySide6"那种做法**（把 `.venv\Lib\site-packages` 写进
+`PYTHONPATH`）：那是开发机上的临时手段，用户机器上不存在那个 `.venv`，
+而且升级 Python 就会失效。它现在只作为"排查问题时手动跑一下"的备选，
+见文末附录。
+
+---
+
+## 1.1 备选（仅开发者排障）：源码 + 双 venv 拼依赖
 
 本机两个 venv 各带「一半」依赖，用 `PYTHONPATH` 跨 venv 借 PySide6 即可跑通：
 
@@ -18,9 +50,6 @@
 用**独立 MCP venv 的 python** 启动服务脚本，并把「项目根 + 项目 `.venv` 的
 site-packages」写进 `PYTHONPATH`：前者让 `capability_api.py` 及纯逻辑模块可导入，
 后者让 P1 能力跨 venv 借到 `PySide6.QtCore.QSettings`（实测读到 56 键真实配置）。
-
-把下面这段粘贴进 MCP 客户端的 `mcpServers` 配置（如 `~/.workbuddy/mcp.json`、
-`~/.cursor/mcp.json`，与已有的 `serial-assistant` 条目**合并**，别覆盖别人）：
 
 ```json
 {
@@ -36,7 +65,8 @@ site-packages」写进 `PYTHONPATH`：前者让 `capability_api.py` 及纯逻辑
 }
 ```
 
-> 零安装、不污染项目 `.venv`、不写系统 Python；依赖都在 F 盘 / 用户目录。
+> ⚠️ 这条只对**开发机**有意义（依赖那两个 venv 同时存在）。
+> 交付给用户一律用 1 节那条 `--mcp-serve`。
 > 服务对 mcp 1.x（FastMCP）与 2.x（MCPServer）都兼容（本机走 2.x 分支）。
 
 ---
