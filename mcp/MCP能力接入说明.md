@@ -41,7 +41,7 @@ site-packages」写进 `PYTHONPATH`：前者让 `capability_api.py` 及纯逻辑
 
 ---
 
-## 2. 暴露的能力：28 个，全部只读
+## 2. 暴露的能力：32 个，全部只读
 
 工具从 `capability_api.list_tools()` **动态注册**；每个工具转调
 `capability_api.call(name, params)`，`ok=False` 时以工具错误形式返回。
@@ -62,7 +62,7 @@ site-packages」写进 `PYTHONPATH`：前者让 `capability_api.py` 及纯逻辑
 | EKF | `soc_ekf4_step` |
 | 结构化缓存 | `rx_export_session`（每次新建 `Session`，不碰模块级单例、不落盘） |
 
-### P1（12 个，需 PySide6，函数内延迟 import）
+### P1（16 个，需 PySide6，函数内延迟 import）
 
 只读查询，模块顶层依赖 `PySide6.QtCore.QSettings`；缺失时该能力返回
 `ok=False / error.type=Unavailable`（门面本身不受影响）：
@@ -74,7 +74,36 @@ site-packages」写进 `PYTHONPATH`：前者让 `capability_api.py` 及纯逻辑
 | DLC | `dlc_discover` |
 | 会话库 | `rx_store_info`（`count`/`stats` 只读查询） |
 | 接收历史 | `rx_history_labels` |
+| **接收内容正文**（2026-12-02） | `rx_latest_rounds` / `rx_round_detail` / `rx_range` / `rx_diagnose` —— 见下节 |
 | 串口驱动（2026-11-12） | `driver_status`：随包带了哪些芯片驱动、本机驱动库缺哪些、当前插着哪些设备没驱动（**只读，不安装**；安装要走界面里用户点 UAC） |
+
+### 读接收内容正文（2026-12-02，4 个）
+
+让 Agent **直接读"串口收到了什么"**，而不是只知道"收了多少帧"。数据源是本地会话库
+`<日志目录>\历史数据\<车号>.db`（SQLite），所以**不碰串口、不抢设备**——用户界面
+照常连着口收数据，两边互不干扰。
+
+| 能力 | 参数 | 返回 |
+|---|---|---|
+| `rx_latest_rounds` | `vehicle` / `limit`(1~200) / `include_raw` | 最近 N 轮：`ts`、`modules`、`raw`（可关）、`raw_truncated` |
+| `rx_round_detail` | `ts` / `vehicle` | 该轮逐模组 `cells_mv` / `temps_c` + 整块原文 |
+| `rx_range` | `start` / `end` / `vehicle` / `limit`(1~1000) / `include_raw` | 区间内各轮（升序） |
+| `rx_diagnose` | `limit`(1~1000) / `vehicle` | 越界/断线/BMS 错误清单 + `summary` + `cell_stats` + `notes` |
+
+⛔ 三条必须知道的实现事实（改写前先读 `capability_api.py` 里那段注释）：
+
+1. **必须先 `app_log.init()`**。`rx_store` 的路径解析走 `app_log.path()`；MCP 是
+   独立进程，没 init 过 → 路径为 `None` → 查询**静默返回 0**（不抛异常）。实测：
+   不 init = 0 帧，init 后 = 174511 帧。这是本层最早的假阴性。
+2. **`raw` 按 `ts` 去重**。同一轮里 5 个模组的电压帧与温度帧共用同一份整块报文
+   （174511 帧 → 24154 份不同 raw、24585 个 ts）。按帧返回等于让 AI 把同一段
+   2KB 文本读 10 遍。
+3. **"有 BMS 字样" ≠ "BMS 报错"**。真机正常报文写的就是 `BMS OK`，只有
+   `BMS Error` 才算错；且 `[BOOT] USART1 ready: 115200 8N1` 这种开机日志会被
+   解析器硬套成 `cells=[115200, 8000]`，这种量程外读数要剔除并单列
+   （`outlier_cells`），否则 `max_mv` 会被抬到 115200。
+
+深度判据见 `devtools/_verify_rx_read.py`（65 条断言 + `--negative` 证伪对照）。
 
 ---
 
@@ -99,7 +128,7 @@ site-packages」写进 `PYTHONPATH`：前者让 `capability_api.py` 及纯逻辑
 
 | | `serial-assistant`（已发布） | `serial-assistant-capabilities`（本服务） |
 |---|---|---|
-| 工具数 | 正好 9 个 | 28 个 |
+| 工具数 | 正好 9 个 | 32 个 |
 | 作用 | 开关串口、收发字节、直连 pyserial 硬件 | 软件内部只读计算/查询 |
 | venv | 独立 MCP venv | 独立 MCP venv（+ PYTHONPATH 借 PySide6） |
 | 触碰硬件 | 是 | **否** |
@@ -112,7 +141,7 @@ site-packages」写进 `PYTHONPATH`：前者让 `capability_api.py` 及纯逻辑
 ## 5. 自检 / 验证命令
 
 ```bash
-# 只读契约验证（33 条断言，含数值回归、异常隔离、QSettings 零污染）
+# 只读契约验证（35 条断言，含数值回归、异常隔离、QSettings 零污染）
 .venv/Scripts/python.exe devtools/_verify_capability_api.py
 
 # 静态检查

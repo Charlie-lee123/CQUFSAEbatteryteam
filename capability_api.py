@@ -24,6 +24,7 @@ import argparse
 import importlib
 import json
 import math
+import re
 import sys
 import types
 from dataclasses import fields, is_dataclass
@@ -452,6 +453,357 @@ def _t_rx_history_labels(p):
     return _module("rx_history").labels_of(_safe_folder(p.get("folder")))
 
 
+# ================================================================ 接收内容（读正文）
+# 2026-12-02 新增：让接入 MCP 的 Agent 能**直接读到串口收到的内容**并判读。
+# 此前这一层只有 rx_store_info（只给 count/stats）和 rx_history_labels（只给路径），
+# AI 拿到的永远是"有多少帧"而不是"帧里写了什么"——它没法分析、没法看问题。
+#
+# ⛔⛔ 三个必须守住的事实（实测，改动前先读）：
+# ① **必须先 app_log.init()**。rx_store 全部路径解析走 ``app_log.path()``；MCP 是
+#    独立进程，没 init 过 → ``vehicle_db_path()`` 返回 None → 查询**静默返回 0**，
+#    不抛任何异常。实测同一台机器：不 init = 0 帧、init 后 = 174511 帧。这是本层
+#    最早的假阴性——AI 会以为"用户没有数据"。
+# ② **raw 必须按 ts 去重**。同一轮里 module=1..5 的电压帧与温度帧**共用同一份
+#    整块报文 raw**（174511 帧只对应 24154 份不同 raw、24585 个不同 ts）。按帧返回
+#    = AI 把同一段 2KB 报文看 10 遍，白烧上下文还看不清数据。故一律
+#    ``GROUP BY ts`` + ``MAX(raw)``（同 ts 各行 raw 逐字相同，MAX/MIN 等价）。
+# ③ **1 轮 ≠ 10 行**。实测每 ts 平均 7.1 行：10 行的 ts 有 10076 个、1 行的有 4321
+#    个（设备掉帧 / 只发电压段）。模组数一律 ``COUNT(DISTINCT module)`` 现算，别写死。
+#
+# 阈值判读的默认值（customization）与界面完全同源，见 _RX_LIMIT_KEYS。
+_RX_LIMIT_KEYS = ("volt_limit_low", "volt_limit_high",
+                  "temp_limit_low", "temp_limit_high", "broken_wire_mv")
+_RX_RAW_MAX = 20_000        # 单轮原文上限：实测均值 1.8KB、最大 24KB，超了截断
+_RX_ISSUES_MAX = 200        # issues 上限（防刷屏）
+
+# 判定"这一轮是不是真 BMS 报文"的锚点（**只用于"要不要扫这一轮"**）。
+# ⛔ 不能只看"有没有解析出数字"：实测真机里 ``[BOOT] USART1 ready: 115200 8N1``
+# 这种开机日志会被解析器按 ``序号.值`` 硬套成 cells=[115200, 8000]
+# （87261 个电压帧里有 3 帧这样），混进统计会把 max_mv 抬到 115200、
+# spread 抬到 11 万 —— AI 拿到的电芯统计比"没有统计"更糟。
+_RX_BMS_MARK_RE = re.compile(r"(Voltage\d*\s*:|Temperature\d*\s*:|BMS)", re.I)
+# ⛔ "有 BMS 字样" ≠ "BMS 报错"：真机正常报文里写的是 ``BMS OK``，报错才是
+# ``BMS Error``。曾用裸 ``BMS`` 当错误判据，结果 99/100 轮全被判成 bms_error。
+_RX_BMS_ERR_RE = re.compile(r"BMS\s*(?:ERROR|Error|error|FAULT|Fault)", re.I)
+# 电芯电压的物理量程（mV）。超出即"不是电芯读数"（开机日志、波特率数字、
+# 被分包拼进来的别的段），从统计里剔除并单列，⛔ 不参与 max/spread。
+# 单节锂电 0~5V 已远超实际使用范围（本项目判读默认 2500~4500mV）。
+_RX_CELL_SANE_MV = (0, 6000)
+
+
+def _rx_open_all():
+    """打开全部会话库（只读），返回 ``(连接列表, rx_store 模块)``；调用方负责 close。
+
+    ⛔ 先 ``app_log.init()``，理由见本节顶部 ①。连不上库 = 空列表（不是异常）。
+    """
+    _module("app_log").init()
+    store = _module("rx_store")
+    conns = []
+    for path in store._db_files():
+        conn = store._read_conn(path)
+        if conn is not None:
+            conns.append(conn)
+    return conns, store
+
+
+def _rx_close_all(conns):
+    for conn in conns:
+        try:
+            conn.close()
+        except Exception:                                # noqa: BLE001 - 关不掉也不影响结果
+            pass
+
+
+def _rx_json_list(text):
+    """``cells``/``temps`` 列的 JSON 数组 → list[int]；坏数据当空数组（别炸）。"""
+    try:
+        value = json.loads(text or "[]")
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(value, list):
+        return []
+    return [int(v) for v in value if isinstance(v, (int, float)) and not isinstance(v, bool)]
+
+
+def _rx_round_rows(conn, where, args, order, limit):
+    """按轮取 ``(ts, raw, modules)``；``where``/``args`` 由调用方给（可为空）。"""
+    sql = ("SELECT ts, MAX(raw), COUNT(DISTINCT module) FROM frames"
+           + (f" WHERE {where}" if where else "")
+           + f" GROUP BY ts ORDER BY ts {order} LIMIT ?")
+    return conn.execute(sql, tuple(args) + (limit,)).fetchall()
+
+
+def _rx_rounds_payload(rows, include_raw):
+    """行 → 对外结构。⛔ 原文按 _RX_RAW_MAX 截断并明确标 raw_truncated。"""
+    out = []
+    for ts, raw, nmod in rows:
+        text = raw or ""
+        out.append({
+            "ts": ts,
+            "modules": int(nmod or 0),
+            "raw": text[:_RX_RAW_MAX] if include_raw else "",
+            "raw_truncated": bool(include_raw and len(text) > _RX_RAW_MAX),
+        })
+    return out
+
+
+def _t_rx_latest_rounds(p):
+    """最近 N 轮接收内容（新→旧）。先去重再取，见 ②。"""
+    limit = _int(p, "limit", 5)
+    if not 1 <= limit <= 200:
+        raise InvalidParams(f"limit 必须在 [1,200]（收到 {limit}）")
+    include_raw = _bool(p, "include_raw", True)
+    vehicle = _text(p, "vehicle", "").strip()
+    where = "vehicle=?" if vehicle else ""
+    args = (vehicle,) if vehicle else ()
+    conns, _store = _rx_open_all()
+    rounds, total = [], 0
+    try:
+        for conn in conns:
+            rounds.extend(_rx_rounds_payload(
+                _rx_round_rows(conn, where, args, "DESC", limit), include_raw))
+            total += int(conn.execute(
+                "SELECT COUNT(*) FROM frames" + (f" WHERE {where}" if where else ""),
+                args).fetchone()[0])
+    finally:
+        _rx_close_all(conns)
+    rounds.sort(key=lambda r: r["ts"], reverse=True)
+    rounds = rounds[:limit]
+    data = {"rounds": rounds, "returned": len(rounds), "total_frames": total}
+    if not rounds:
+        data["note"] = ("没有读到会话库数据：确认软件里「记录接收数据」开着、"
+                        "并且至少收过一轮（库文件在 <日志目录>\\历史数据\\<车号>.db）")
+    return data
+
+
+def _t_rx_round_detail(p):
+    """某一轮的结构化数据：逐模组电芯电压 + 温度，外加整块原文。"""
+    ts = _text(p, "ts", "").strip()
+    if not ts:
+        raise InvalidParams("缺少参数 ts（ISO 时间；先用 rx_latest_rounds 看有哪些）")
+    conns, _store = _rx_open_all()
+    modules, raw, vehicle = {}, "", ""
+    try:
+        for conn in conns:
+            rows = conn.execute(
+                "SELECT module, cells, temps, raw, vehicle FROM frames"
+                " WHERE ts=? ORDER BY module", (ts,)).fetchall()
+            for module, cells, temps, block, veh in rows:
+                key = int(module) if module is not None else 0
+                item = modules.setdefault(key, {"module": key,
+                                                "cells_mv": [], "temps_c": []})
+                if not item["cells_mv"]:
+                    item["cells_mv"] = _rx_json_list(cells)
+                if not item["temps_c"]:
+                    item["temps_c"] = _rx_json_list(temps)
+                if not raw:
+                    raw = block or ""
+                if not vehicle:
+                    vehicle = veh or ""
+    finally:
+        _rx_close_all(conns)
+    out = {
+        "ts": ts,
+        "vehicle": vehicle,
+        "raw": raw[:_RX_RAW_MAX],
+        "raw_truncated": len(raw) > _RX_RAW_MAX,
+        "modules": [modules[k] for k in sorted(modules)],
+    }
+    if not modules:
+        out["note"] = f"该时刻没有数据：{ts}"
+    return out
+
+
+def _t_rx_range(p):
+    """按时间范围读（升序）。AI 复查"刚才那几分钟"用这个。"""
+    from datetime import datetime
+    raw_start = _text(p, "start", "").strip()
+    raw_end = _text(p, "end", "").strip()
+    if not raw_start or not raw_end:
+        raise InvalidParams("start 与 end 都必填（ISO 时间，如 2026-11-22T12:00:00）")
+    for key, value in (("start", raw_start), ("end", raw_end)):
+        try:
+            datetime.fromisoformat(value)
+        except (ValueError, TypeError) as exc:
+            raise InvalidParams(f"{key} 不是合法 ISO 时间：{value}") from exc
+    limit = _int(p, "limit", 50)
+    if not 1 <= limit <= 1000:
+        raise InvalidParams(f"limit 必须在 [1,1000]（收到 {limit}）")
+    include_raw = _bool(p, "include_raw", False)
+    vehicle = _text(p, "vehicle", "").strip()
+    if raw_start > raw_end:
+        # 不静默返空：这几乎总是调用方把两个参数写反了，要说出来。
+        return {"rounds": [], "returned": 0, "truncated": False,
+                "note": f"start({raw_start}) 晚于 end({raw_end})，区间为空；是不是写反了？"}
+    clauses, args = ["ts>=?", "ts<=?"], [raw_start, raw_end]
+    if vehicle:
+        clauses.append("vehicle=?")
+        args.append(vehicle)
+    where = " AND ".join(clauses)
+    conns, _store = _rx_open_all()
+    rounds = []
+    try:
+        for conn in conns:
+            rounds.extend(_rx_rounds_payload(
+                _rx_round_rows(conn, where, args, "ASC", limit + 1), include_raw))
+    finally:
+        _rx_close_all(conns)
+    rounds.sort(key=lambda r: r["ts"])
+    truncated = len(rounds) > limit
+    rounds = rounds[:limit]
+    data = {"rounds": rounds, "returned": len(rounds), "truncated": truncated}
+    if truncated:
+        data["note"] = f"区间内轮数超过 limit={limit}，已只返回最早的 {limit} 轮；缩小时间范围或加大 limit"
+    elif not rounds:
+        data["note"] = "该时间范围内没有数据"
+    return data
+
+
+def _t_rx_diagnose(p):
+    """判读：越界电芯 / 断线 / BMS 错误 + 电芯统计。**这是"AI 帮我看有没有问题"的入口。**
+
+    阈值与界面同源（customization 的 5 个键），所以 AI 的结论和用户屏幕上看到的一致。
+    """
+    limit = _int(p, "limit", 100)
+    if not 1 <= limit <= 1000:
+        raise InvalidParams(f"limit 必须在 [1,1000]（收到 {limit}）")
+    vehicle = _text(p, "vehicle", "").strip()
+    custom = _module("customization")
+    limits = {}
+    for key in _RX_LIMIT_KEYS:
+        try:
+            limits[key] = int(custom.get(key))
+        except Exception:                                # noqa: BLE001 - 配置读坏用默认
+            limits[key] = 0
+    v_lo = limits["volt_limit_low"]
+    v_hi = limits["volt_limit_high"]
+    t_lo = limits["temp_limit_low"]
+    t_hi = limits["temp_limit_high"]
+    wire = limits["broken_wire_mv"]
+
+    where = "vehicle=?" if vehicle else ""
+    args = (vehicle,) if vehicle else ()
+    conns, _store = _rx_open_all()
+    issues, notes = [], []
+    stat = {"min_mv": 0, "max_mv": 0, "sum_mv": 0, "count": 0}
+    scanned, skipped, outliers = 0, 0, []
+    bms_re = _RX_BMS_MARK_RE
+    first_ts, last_ts = "", ""
+    try:
+        # 逐轮取（按 ts 去重后的原文 + 模组数），再从同 ts 的行里取 cells/temps。
+        for conn in conns:
+            rows = _rx_round_rows(conn, where, args, "DESC", limit)
+            for ts, raw, _nmod in rows:
+                if not bms_re.search(raw or ""):
+                    # ⛔ 不是 BMS 报文（设备开机日志等）：整轮跳过，别污染统计。
+                    skipped += 1
+                    continue
+                scanned += 1
+                if not last_ts:
+                    last_ts = ts
+                first_ts = ts
+                frames = conn.execute(
+                    "SELECT module, cells, temps, raw FROM frames WHERE ts=?"
+                    " ORDER BY module", (ts,)).fetchall()
+                for module, cells, temps, block in frames:
+                    idx_m = int(module) if module is not None else 0
+                    voltages = _rx_json_list(cells)
+                    for i, mv in enumerate(voltages, 1):
+                        # ⛔ 量程外的值不是电芯读数（开机日志的 115200、被拼进来的
+                        # 波特率数字）。剔出统计，但**仍然报成 issue** —— 让 AI 知道
+                        # "这段报文里有不该出现的数"，而不是静默丢掉。
+                        if not _RX_CELL_SANE_MV[0] <= mv <= _RX_CELL_SANE_MV[1]:
+                            outliers.append({"ts": ts, "module": idx_m, "index": i,
+                                             "value": mv})
+                            continue
+                        stat["count"] += 1
+                        stat["sum_mv"] += mv
+                        if not stat["min_mv"] or mv < stat["min_mv"]:
+                            stat["min_mv"] = mv
+                        if mv > stat["max_mv"]:
+                            stat["max_mv"] = mv
+                        if mv < v_lo:
+                            issues.append({"kind": "volt_low", "ts": ts, "module": idx_m,
+                                           "index": i, "value": mv, "limit": v_lo,
+                                           "detail": f"{mv} mV 低于下限 {v_lo} mV"})
+                        elif mv > v_hi:
+                            issues.append({"kind": "volt_high", "ts": ts, "module": idx_m,
+                                           "index": i, "value": mv, "limit": v_hi,
+                                           "detail": f"{mv} mV 高于上限 {v_hi} mV"})
+                    if wire > 0:
+                        for i in range(len(voltages) - 1):
+                            gap = abs(voltages[i + 1] - voltages[i])
+                            if gap >= wire:
+                                issues.append({"kind": "broken_wire", "ts": ts,
+                                               "module": idx_m, "index": i + 1,
+                                               "value": gap, "limit": wire,
+                                               "detail": f"第 {i + 1}/{i + 2} 电芯压差 {gap} mV ≥ 断线阈值 {wire} mV"})
+                    for i, deg in enumerate(_rx_json_list(temps), 1):
+                        if deg < t_lo:
+                            issues.append({"kind": "temp_low", "ts": ts, "module": idx_m,
+                                           "index": i, "value": deg, "limit": t_lo,
+                                           "detail": f"{deg} ℃ 低于下限 {t_lo} ℃"})
+                        elif deg > t_hi:
+                            issues.append({"kind": "temp_high", "ts": ts, "module": idx_m,
+                                           "index": i, "value": deg, "limit": t_hi,
+                                           "detail": f"{deg} ℃ 高于上限 {t_hi} ℃"})
+                # ⛔ 用专门的报错正则，**不是** _RX_BMS_MARK_RE（后者只判断
+                # "是不是 BMS 报文"，含裸 BMS —— 真机正常报文写的就是 ``BMS OK``）。
+                hit = _RX_BMS_ERR_RE.search(block or raw or "")
+                if hit:
+                    text = block or raw or ""
+                    start = max(0, text.rfind("\n", 0, hit.start()) + 1)
+                    line = text[start:].splitlines()[0] if start < len(text) else ""
+                    issues.append({"kind": "bms_error", "ts": ts, "module": 0, "index": 0,
+                                   "value": 0, "limit": 0, "detail": line[:120].strip()})
+    finally:
+        _rx_close_all(conns)
+
+    summary = {k: 0 for k in ("volt_low", "volt_high", "temp_low", "temp_high",
+                              "broken_wire", "bms_error")}
+    for item in issues:
+        summary[item["kind"]] = summary.get(item["kind"], 0) + 1
+    summary["total"] = len(issues)
+    count = stat["count"]
+    cell_stats = {
+        "min_mv": stat["min_mv"], "max_mv": stat["max_mv"],
+        "avg_mv": int(stat["sum_mv"] / count) if count else 0,
+        "spread_mv": (stat["max_mv"] - stat["min_mv"]) if count else 0,
+        "count": count,
+    }
+    notes.append(f"扫描 {scanned} 轮（按 ts 去重；每轮含电压帧与温度帧）")
+    if skipped:
+        notes.append(f"跳过 {skipped} 轮非 BMS 报文（设备开机日志等，"
+                     "里面没有 Voltage/Temperature/BMS 标记）——不计入电芯统计")
+    if outliers:
+        sample = "；".join(f"{o['ts']} 模组{o['module']} 第{o['index']}点={o['value']}"
+                          for o in outliers[:3])
+        notes.append(f"剔除 {len(outliers)} 个量程外读数（不在 "
+                     f"{_RX_CELL_SANE_MV[0]}~{_RX_CELL_SANE_MV[1]} mV），"
+                     f"不参与 min/max/avg：{sample}")
+    notes.append(f"阈值取自用户设置：电压 {v_lo}~{v_hi} mV、温度 {t_lo}~{t_hi} ℃")
+    if wire > 0:
+        notes.append(f"断线判读已开启：相邻电芯压差 ≥ {wire} mV")
+    else:
+        notes.append("断线判读已关闭（broken_wire_mv=0），本次不做断线判断")
+    if len(issues) > _RX_ISSUES_MAX:
+        notes.append(f"问题共 {len(issues)} 条，只列出前 {_RX_ISSUES_MAX} 条")
+        issues = issues[:_RX_ISSUES_MAX]
+    if not scanned:
+        notes.append("没读到任何数据：确认软件里已收过数据且「记录接收数据」开着")
+    return {
+        "scanned_rounds": scanned,
+        "time_range": {"from": first_ts, "to": last_ts},
+        "thresholds": {"volt_low": v_lo, "volt_high": v_hi, "temp_low": t_lo,
+                       "temp_high": t_hi, "broken_wire_mv": wire},
+        "issues": issues,
+        "summary": summary,
+        "cell_stats": cell_stats,
+        "outlier_cells": outliers[:_RX_ISSUES_MAX],
+        "notes": notes,
+    }
+
+
 # ================================================================ 注册表
 # 显式列出每个 handler（而非按字符串名索引），静态检查（vulture）可见其被引用。
 # P0：requires=None（零 Qt，直接 import）；P1：requires="PySide6"（延迟 import）。
@@ -525,6 +877,22 @@ _register("driver_status",
           "当前插着哪些设备没驱动（只读，不安装）", {}, _t_driver_status)
 _register("rx_history_labels", "某目录下历史文件 → [(标签,绝对路径)]（只读）",
           {"folder": "str"}, _t_rx_history_labels, "PySide6")
+# ---- 接收内容正文（2026-12-02）：AI 读"收到了什么"，而不是"收了多少帧" ----
+_register("rx_latest_rounds",
+          "读最近 N 轮接收内容原文（新→旧；同轮按 ts 去重，不会把同一份 raw 重复给出）",
+          {"vehicle": "str", "limit": "int", "include_raw": "bool"},
+          _t_rx_latest_rounds, "PySide6")
+_register("rx_round_detail",
+          "读某一轮的结构化数据：逐模组 cells_mv / temps_c + 整块原文",
+          {"ts": "str", "vehicle": "str"}, _t_rx_round_detail, "PySide6")
+_register("rx_range",
+          "按时间范围读接收内容（升序）；include_raw=false 时只给轮摘要",
+          {"start": "str", "end": "str", "vehicle": "str", "limit": "int",
+           "include_raw": "bool"}, _t_rx_range, "PySide6")
+_register("rx_diagnose",
+          "判读接收数据：电压/温度越界、断线、BMS 错误 + 电芯统计"
+          "（阈值取用户设置，与界面显示同源）",
+          {"limit": "int", "vehicle": "str"}, _t_rx_diagnose, "PySide6")
 
 
 # ---------------------------------------------------------------- 对外 API

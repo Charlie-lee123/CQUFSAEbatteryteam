@@ -147,6 +147,10 @@ def main() -> int:
             ("customization_specs", {}),
             ("rx_store_info", {}),
             ("rx_history_labels", {"folder": "logs"}),
+            # 2026-12-02 新增：读接收内容正文（详见 devtools/_verify_rx_read.py）。
+            # 这里只做"能调通、能序列化"的冒烟；深度判据在那个脚本里。
+            ("rx_latest_rounds", {"limit": 2, "include_raw": False}),
+            ("rx_diagnose", {"limit": 5}),
         ]
         for name, params in p1_smoke:
             r = C.call(name, params)
