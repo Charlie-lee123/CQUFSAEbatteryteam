@@ -2343,17 +2343,24 @@ def check_mcp_serve(app: QApplication) -> None:
     fields = mcp_bridge.capabilities_fields()
     assert fields["name"] == mcp_bridge.CAPABILITIES_NAME, fields["name"]
     assert fields["transport"] == "stdio", fields["transport"]
-    assert fields["args"] == ["--mcp-serve"], fields["args"]
+    assert "--mcp-serve" in fields["args"], fields["args"]
     command = fields["command"]
     assert command.lower().endswith(".exe"), (
-        f"「命令」必须是 exe 绝对路径（否则用户还得装 python）：{command!r}")
+        f"「命令」必须是可执行文件（否则用户还得装 python）：{command!r}")
     assert os.path.isabs(command), f"必须是绝对路径：{command!r}"
     assert fields["env"] == {}, fields["env"]
+    # ⛔ 源码态的 args 是 [main.py, --mcp-serve]（python.exe --mcp-serve 不成立）；
+    #    打包态才是单条。这里只钉"最后一条一定是 --mcp-serve"，两种形态都成立。
+    assert fields["args"][-1] == "--mcp-serve", fields["args"]
+    if not getattr(sys, "frozen", False):
+        assert fields["args"][0].endswith("main.py"), (
+            f"源码态必须把 main.py 放前面，否则解释器会把 --mcp-serve "
+            f"当成非法选项：{fields['args']!r}")
 
     cfg = json.loads(mcp_bridge.capabilities_config_json())
     entry = cfg["mcpServers"][mcp_bridge.CAPABILITIES_NAME]
     assert entry["command"] == command, "复制出来的 JSON 与字段不一致"
-    assert entry["args"] == ["--mcp-serve"], entry["args"]
+    assert entry["args"] == list(fields["args"]), entry["args"]
 
     # 接入包必须把两个服务都讲到（否则 Agent 只会装那个需要 venv 的）
     text = mcp_bridge.deploy_payload()

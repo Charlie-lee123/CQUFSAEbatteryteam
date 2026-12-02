@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-r"""od207 验签：**下载 exe 即拥有全部 32 个 MCP 只读能力**（第 28 次任务）。
+r"""od208 验签：**下载 exe 即拥有全部 32 个 MCP 只读能力**（第 28 次任务）。
 
 ⚠️ 本轮的产物边界（和 od206 正相反，别沿用旧判据）
 -----------------------------------------------------
@@ -47,8 +47,8 @@ od206 的判据是「``capability_api`` **不**进 exe 是架构事实」。本�
    而 E1~E6 应仍通过。这就证明 R 段真的在测本轮新增的东西。
 
 用法：
-    .venv\Scripts\python.exe devtools\_verify_od207_pyz.py [exe] [SHA前16]
-    .venv\Scripts\python.exe devtools\_verify_od207_pyz.py --negative
+    .venv\Scripts\python.exe devtools\_verify_od208_pyz.py [exe] [SHA前16]
+    .venv\Scripts\python.exe devtools\_verify_od208_pyz.py --negative
 """
 from __future__ import annotations
 
@@ -71,8 +71,9 @@ _PASS: list[str] = []
 _MODULES = ("main_window", "ui_settings", "ui_monitor", "soc_ekf",
             "soc_display", "splash_motion", "dlc_host", "customization")
 
-# 上一版 SHA 前缀（od206），用于避免拿陈旧包误验
-_STALE = {"9ff7a9ed"}
+# 上一版 SHA 前缀（od206 = 缺口版；od207 = 同一轮的中间构建，对话框高度
+# 1367px 会切掉按钮，已作废）。用作"避免拿陈旧包误验"。
+_STALE = {"9ff7a9ed", "d107261c"}
 
 _NEW_CAPS = ("rx_latest_rounds", "rx_round_detail", "rx_range", "rx_diagnose")
 

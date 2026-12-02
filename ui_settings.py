@@ -835,7 +835,7 @@ class McpManualDialog(QDialog):
 
         self.setWindowTitle("MCP 手动填写参数")
         self.setModal(True)
-        self.setMinimumWidth(620)
+        self.setMinimumWidth(660)
         self._scheme = scheme
         # ⛔ ``_fields`` 必须保持是**串口收发服务**那一组：selftest 与
         #    McpManualDialog 的既有断言都按它取值（见 check_mcp_manual ①）。
@@ -853,20 +853,36 @@ class McpManualDialog(QDialog):
         tip.setWordWrap(True)
         root.addWidget(tip)
 
+        # ⛔⛔ 内容必须可滚动、按钮必须固定在外面：两组字段加起来 1367px 高，
+        #    而用户屏幕逻辑高度只有 1000 —— 不做滚动的话底部的「关闭」按钮
+        #    直接被切到屏幕外，用户以为对话框卡死了（实测本机 1367px）。
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setObjectName("settingsScroll")
+        body = QWidget()
+        body.setObjectName("settingsBody")
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 12, 0)   # 给滚动条留空隙
+        body_layout.setSpacing(GAP)
+        scroll.setWidget(body)
+        root.addWidget(scroll, 1)
+
         # ---- ① 数据读取服务（零依赖，推荐先配它）----
         cap_title = QLabel("①  数据读取服务 —— 零依赖，不用装任何东西")
         cap_title.setFont(ui_font(11.5))
         cap_title.setObjectName("groupCaption")
         cap_title.setWordWrap(True)
-        root.addWidget(cap_title)
+        body_layout.addWidget(cap_title)
 
-        root.addLayout(self._form_for(self._cap_fields, (
+        body_layout.addLayout(self._form_for(self._cap_fields, (
             ("名称", self._cap_fields["name"], "客户端里显示的名字，建议保持默认"),
             ("类型", self._cap_fields["transport"], "stdio（由客户端拉起，不占端口）"),
             ("命令", self._cap_fields["command"] or "SerialAssistant.exe",
              "就填本程序自己的路径 —— 它同时充当 MCP 服务，不需要 python.exe"),
             ("参数", " ".join(self._cap_fields["args"]),
-             "只有一条：--mcp-serve（让本程序以 stdio 服务方式运行）"),
+             "让本程序以 stdio 服务方式运行（源码态还会带一个 main.py 路径）"),
             ("环境变量", "", "不需要 —— 那个对话框里保持为空即可"),
         )))
 
@@ -874,26 +890,16 @@ class McpManualDialog(QDialog):
         cap_note.setFont(ui_font(10.5))
         cap_note.setObjectName("groupCaption")
         cap_note.setWordWrap(True)
-        root.addWidget(cap_note)
-
-        cap_row = QHBoxLayout()
-        cap_row.setSpacing(GAP)
-        self.btn_cap_json = InkButton("复制数据服务 JSON", variant="ghost")
-        self.btn_cap_json.setToolTip(
-            "这段直接可用（路径已填成本机真实值），粘进 mcp.json 即可")
-        self.btn_cap_json.clicked.connect(self._copy_cap_json)
-        cap_row.addWidget(self.btn_cap_json)
-        cap_row.addStretch(1)
-        root.addLayout(cap_row)
+        body_layout.addWidget(cap_note)
 
         # ---- ② 串口收发服务（需要 venv）----
         hw_title = QLabel("②  串口收发服务 —— 需要 Python + mcp/pyserial（第 1~4 步）")
         hw_title.setFont(ui_font(11.5))
         hw_title.setObjectName("groupCaption")
         hw_title.setWordWrap(True)
-        root.addWidget(hw_title)
+        body_layout.addWidget(hw_title)
 
-        root.addLayout(self._form_for(self._fields, (
+        body_layout.addLayout(self._form_for(self._fields, (
             ("名称", self._fields["name"], "客户端里显示的名字，随便改，但建议保持一致"),
             ("类型", self._fields["transport"], "本服务走 stdio（由客户端拉起，不占端口）"),
             ("命令", self._fields["command"] or "python",
@@ -907,11 +913,19 @@ class McpManualDialog(QDialog):
             note.setFont(ui_font(10.5))
             note.setObjectName("groupCaption")
             note.setWordWrap(True)
-            root.addWidget(note)
+            body_layout.addWidget(note)
 
         row = QHBoxLayout()
         row.setSpacing(GAP)
-        self.btn_json = InkButton("复制整段 JSON", variant="ghost")
+        # ⛔ 两个复制按钮都放在**滚动区之外**的固定栏里：内容可滚，但按钮永远
+        #    看得见。第一版把「复制数据服务 JSON」放在滚动区里，实测被滚出
+        #    可视范围 —— 用户根本找不到本页最重要的那个按钮。
+        self.btn_cap_json = InkButton("复制数据服务 JSON", variant="primary")
+        self.btn_cap_json.setToolTip(
+            "零依赖那个服务（路径已填成本机真实值），粘进 mcp.json 即可")
+        self.btn_cap_json.clicked.connect(self._copy_cap_json)
+        row.addWidget(self.btn_cap_json)
+        self.btn_json = InkButton("复制串口服务 JSON", variant="ghost")
         self.btn_json.setToolTip("给能直接读配置文件的客户端用（Claude / Cursor / WorkBuddy 的 mcp.json）")
         self.btn_json.clicked.connect(self._copy_json)
         row.addWidget(self.btn_json)

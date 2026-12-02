@@ -34,12 +34,12 @@ SETUP_ASSET_SUFFIX = ".exe"
 # v3.0（用户 2026-11-27 定案：本轮改动仍算 3.0，不另立 3.1）→ 发布脚本在发
 # Release 时写回本版真实哈希，在那之前按规矩留空。
 LATEST_EXE_SHA256 = (
-    "d107261cdc84c01683bf1d76c221b6aec70d015794b03fe30fb525772f83c2ba"
+    "db5f019ea2f6a590a8bc8de91f17ed3a238b9ad8133aa856edd477fa6a1904cf"
 )
 
 # 当前 Release 里**安装包**的 SHA256（同上，由发布脚本写回）。
 # 空串 = 尚未记录（同上：更新会明确报错而不是静默跳过）。
 LATEST_SETUP_SHA256 = (
-    "eac72edec02d17676a0ca80356c05fddb473c44ad95144d7e80a9850af616c42"
+    "13dbf181f1d2bdcda557da8019ff5b9bf49f9eb486c2272edd1cf36993b8943d"
 )
 

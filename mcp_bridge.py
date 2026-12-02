@@ -73,14 +73,30 @@ CAPABILITIES_NAME = "serial-assistant-capabilities"
 
 
 def capabilities_command() -> str:
-    """能力服务的「命令」：打包态 = 本 exe 自己；源码态 = 当前 Python。
+    """能力服务的「命令」。
 
-    源码态下 `python main.py --mcp-serve` 同样可用（`sys.argv` 里就有那个
-    flag），所以两种形态共用同一段 args。
+    打包态 = 本 exe 自己（``SerialAssistant.exe --mcp-serve`` 直接成立）；
+    源码态 = 当前 Python 解释器 —— 但那样光给 ``--mcp-serve`` 是不成立的
+    （``python.exe --mcp-serve`` 会被当成给解释器的非法选项），必须把
+    ``main.py`` 放在参数前面。见 :func:`capabilities_args`。
     """
     if getattr(sys, "frozen", False):
         return os.path.abspath(sys.executable)
     return sys.executable or ""
+
+
+def capabilities_args() -> list[str]:
+    """能力服务的「参数」。
+
+    ⛔ 两种形态的参数**不一样**，别图省事共用一份：
+      · 打包态：exe 自己就是入口 → ``["--mcp-serve"]``
+      · 源码态：要显式给入口脚本 → ``["<项目>/main.py", "--mcp-serve"]``
+        （实测 ``python.exe --mcp-serve`` 会以 "Unknown option" 退出码 2 结束）
+    """
+    if getattr(sys, "frozen", False):
+        return list(CAPABILITIES_ARGS)
+    entry = os.path.join(_bundle_base(), "main.py")
+    return [entry, *CAPABILITIES_ARGS]
 
 
 def capabilities_fields() -> dict:
@@ -88,13 +104,15 @@ def capabilities_fields() -> dict:
 
     ⛔ 这里刻意不写 notes 里的"要装什么"——它什么都不用装，这是它存在的
        全部意义。写了反而让用户以为还要 pip。
+    ⛔ notes 是纯文本 QLabel 显示的（不渲染 markdown），**别写 ``**加粗**``**
+       —— 那会原样显示成星号（第一版就是这样）。
     """
     command = capabilities_command()
     notes = []
     if not command:
         notes.append("取不到 exe 路径：请手动填 SerialAssistant.exe 的绝对路径。")
     notes.append(
-        "这个服务**不需要装 Python、不需要 pip**：它就是本程序自己，"
+        "这个服务不需要装 Python、也不需要 pip：它就是本程序自己，"
         "32 个只读工具全部来自你机器上已有的数据。")
     notes.append(
         "它只读不写，也不碰串口 —— 可以和「9 工具硬件服务」同时配置，互不干扰。")
@@ -102,7 +120,7 @@ def capabilities_fields() -> dict:
         "name": CAPABILITIES_NAME,
         "transport": "stdio",
         "command": command,
-        "args": list(CAPABILITIES_ARGS),
+        "args": capabilities_args(),
         "env": {},
         "notes": notes,
     }
@@ -113,12 +131,13 @@ def capabilities_config_json() -> str:
     command = capabilities_command() or "<SerialAssistant.exe 的绝对路径>"
     # JSON 里反斜杠必须转义；正斜杠 Windows 也认，但保持原生更好读
     escaped = command.replace("\\", "\\\\")
+    args = json.dumps(capabilities_args())
     return (
         '{\n'
         '  "mcpServers": {\n'
         f'    "{CAPABILITIES_NAME}": {{\n'
         f'      "command": "{escaped}",\n'
-        f'      "args": {json.dumps(CAPABILITIES_ARGS)},\n'
+        f'      "args": {args},\n'
         '      "env": {}\n'
         '    }\n'
         '  }\n'

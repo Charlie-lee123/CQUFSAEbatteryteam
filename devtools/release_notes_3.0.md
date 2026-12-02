@@ -351,7 +351,7 @@ SOC 数据来源 / 总电压来源、启动时最大化 / 最大化时保留任�
 
 | 文件 | 大小 | SHA256 |
 |---|---|---|
-| `SerialAssistant.exe`（免安装） | 48,083,504 B | `d107261cdc84c01683bf1d76c221b6aec70d015794b03fe30fb525772f83c2ba` |
-| `SerialAssistant-setup-3.0.exe`（安装版） | 49,475,194 B | `eac72edec02d17676a0ca80356c05fddb473c44ad95144d7e80a9850af616c42` |
+| `SerialAssistant.exe`（免安装） | 48,084,813 B | `db5f019ea2f6a590a8bc8de91f17ed3a238b9ad8133aa856edd477fa6a1904cf` |
+| `SerialAssistant-setup-3.0.exe`（安装版） | 49,475,847 B | `13dbf181f1d2bdcda557da8019ff5b9bf49f9eb486c2272edd1cf36993b8943d` |
 
 软件内的自动更新会用上面的哈希校验下载内容；对不上会明确报错，不会静默装上坏包。
