@@ -52,7 +52,6 @@ SHA_SOURCE_TIMEOUT_MS = 4500
 # 代理策略层：系统代理 → 本机 Clash → 直连。全并行仍拿不到版本时逐层切，
 # 每层只跑 CHECK_PASSES 轮；最坏 ≈ 3 × 4.8s，典型 1s 内。
 CLASH_PROXY = ("127.0.0.1", 7897)
-DOWNLOAD_PASSES = 1              # 下载源链重试轮数（源多了，一轮足够）
 STALL_MS = 8000                  # 下载"多久没有任何新字节"就换源
 # 同时抢跑的下载源数：2 条（内存峰值 ≈ 2×包体）。再大收益递减、峰值内存翻倍。
 RACERS_PER_BATCH = 2
@@ -69,12 +68,19 @@ RACERS_PER_BATCH = 2
 #   ① 版本检测：**所有源并行发**，谁先回有效内容就用谁（顺手完成测速）；
 #   ② 下载：用刚才测出来的最快镜像起跑，**卡住 8 秒没新字节就换下一条**。
 # 多列几条的意义在于"总有一条活着"，而不是指望某一条永远在。
+#
+# ⛔ 定期体检（最近一次 2026-12-03，无代理实测 14 条候选）：
+#    活着：gh-proxy.com（最快）、gh-proxy.org、ghfast.top
+#    已死：hub.gitmirror.com、gitdl.cn（**域名根本解析不到**）、
+#          ghproxy.net（HTTP 500）、gh.llkk.cc / github.moeyy.xyz / ghproxy.cc /
+#          gh.xxooo.cf / gh.97ly.top / ghp.ci / gh.api.99988866.xyz（DNS 无记录）
+#    死源留在表里的代价不是"多试一次"：每一条都要等满 STALL_MS 才判死，
+#    三条一起就是让用户白等 24 秒，还可能撞上停滞死锁（见 UpdateDialog._on_stall）。
+#    加源前请先用真实资产地址跑一次 206 校验，别凭印象。
 MIRROR_PREFIXES = (
-    "https://ghfast.top/",
     "https://gh-proxy.com/",
-    "https://ghproxy.net/",
-    "https://hub.gitmirror.com/",
-    "https://gitdl.cn/",
+    "https://gh-proxy.org/",
+    "https://ghfast.top/",
 )
 
 # 本次会话里测出来的最快镜像前缀（UpdateChecker 命中镜像源时更新）。
@@ -238,6 +244,53 @@ def version_tuple(s: str) -> tuple:
     return tuple(int(p) for p in str(s).split(".") if p.isdigit())
 
 
+def _hash_assignment(text: str, name: str) -> str | None:
+    """从 version.py 里取出某个哈希常量 —— **单行与多行写法都要认**。
+
+    ⛔⛔ 这里踩过一次致命坑（2026-12-03，用户报「更新下载不了」）：
+    原来只写了单行正则 ``^NAME\\s*=\\s*"([0-9a-f]{64})"``，而 version.py 里的
+    哈希在 5eae117 被改成更易读的多行形式::
+
+        LATEST_EXE_SHA256 = (
+            "db5f019e…"
+        )
+
+    解析器于是**静默返回 None**（不是报错！），下载侧 `verify_integrity` 拿到
+    ``sha256=None``、``size=None`` 就判"服务端没有提供本版的校验值"，于是
+    **每一个源都要先下完整个 48MB、再被判不合格丢弃**。用户侧表现就是
+    「下载不了」——而且永远下不完。规则：解析失败必须能被发现，别靠格式约定。
+
+    兼容策略（向前+向后）：``NAME = "..."``、``NAME = (\\n "...")``、
+    ``NAME = ["..."]`` 三种都吃；引号内外空白、单双引号都容忍。
+    """
+    import re
+    # 先定位赋值号右侧的"整个表达式"（到同深度的右括号/行尾为止），再从中挑哈希。
+    # 不直接对整个文件做 DOTALL 匹配：那样越界太容易，一个坏文件能把别的常量吞进来。
+    head = re.search(rf'^\s*{name}\s*=\s*', text, re.M)
+    if not head:
+        return None
+    rest = text[head.end():]
+    # 截取候选区：单行取到行尾；以括号/方括号开头则找到配对的那个括号
+    opener = rest[:1]
+    if opener in ("(", "["):
+        closer = ")" if opener == "(" else "]"
+        depth = 0
+        end = len(rest)
+        for i, ch in enumerate(rest):
+            if ch == opener:
+                depth += 1
+            elif ch == closer:
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+        expr = rest[:end]
+    else:
+        expr = rest.split("\n", 1)[0]
+    m = re.search(r'["\']([0-9a-fA-F]{64})["\']', expr)
+    return m.group(1).lower() if m else None
+
+
 def parse_version_file(text: str) -> dict | None:
     """仓库里 version.py 的内容 → {"version", "sha256", "setup_sha256"}。"""
     import re
@@ -245,12 +298,12 @@ def parse_version_file(text: str) -> dict | None:
     if not m:
         return None
     out = {"version": m.group(1)}
-    m = re.search(r'^LATEST_EXE_SHA256\s*=\s*"([0-9a-fA-F]{64})"', text, re.M)
-    if m:
-        out["sha256"] = m.group(1).lower()
-    m = re.search(r'^LATEST_SETUP_SHA256\s*=\s*"([0-9a-fA-F]{64})"', text, re.M)
-    if m:
-        out["setup_sha256"] = m.group(1).lower()
+    sha = _hash_assignment(text, "LATEST_EXE_SHA256")
+    if sha:
+        out["sha256"] = sha
+    setup_sha = _hash_assignment(text, "LATEST_SETUP_SHA256")
+    if setup_sha:
+        out["setup_sha256"] = setup_sha
     return out
 
 
@@ -297,6 +350,28 @@ def verify_integrity(data: bytes, sha256: str | None = None,
             return (False, f"大小不符（期望 {size:,} B，实得 {len(data):,} B）")
         return (True, "大小校验通过")
     return (False, "服务端没有提供本版的校验值（可能正在发布），请稍后再试")
+
+
+def _no_checksum(why: str) -> bool:
+    """这句失败原因是不是"压根没有校验值"（换源也没用）？
+
+    单独抽出来是为了别靠中文字符串在别处再写一遍：``verify_integrity`` 那句
+    提示语改动时，只有这里需要跟着改。
+    """
+    return "没有提供本版" in why
+
+
+def _incomplete(data: bytes, size: int | None) -> bool:
+    """这是"还没下完"，还是"下完了但内容不对"？
+
+    ⛔ 两者处置完全不同（2026-12-03 加续传时定的规矩）：
+      · **没下完** → 存断点、换源接着下（用户等到的进度不白费）；
+      · **下完了但哈希不符** → 内容坏了（镜像返回错误页、被中间人改），
+        断点必须丢掉，绝不续传 —— 否则会拿着坏前缀一路拼到底。
+    判据只看长度：只有知道总长才能判"中间"。不知道总长时一律当"坏内容"，
+    宁可从 0 重下，也不装一个拼出来的坏包。
+    """
+    return bool(size) and len(data) < size
 
 
 def parse_apply_update_args(argv) -> str | None:
@@ -618,12 +693,16 @@ class UpdateDialog(QDialog):
         #    用来校验新版本。
         self._sha256 = sha256 or None
         self._nam = QNetworkAccessManager(self)
-        self._download_pass = 0
         # 多源抢跑：urls 是本次源链，racers/recv 每条在跑源各一份缓冲与计数
         self._urls: tuple = ()
         self._next_idx = 0
         self._racers: dict = {}
         self._recv: dict = {}
+        # 跨源续传（2026-12-03）：_partial 是"已经确认可用"的前缀，
+        # _partial_len 是它的长度；_resume_from 记录每条源是从哪个偏移起下的。
+        self._partial = bytearray()
+        self._partial_len = 0
+        self._resume_from: dict = {}
         # 卡源看门狗：镜像"连上了但不给数据"是最常见的坑（TCP 通、字节不来），
         # 没有它的话下载会一直挂在那条源上，用户只能看着进度条不动。
         self._stall = QTimer(self)
@@ -692,13 +771,15 @@ class UpdateDialog(QDialog):
     def _update_now(self) -> None:
         if not self._frozen:
             return
-        self._download_pass = 0
         self._urls = release_download_urls(
             self._tag,
             setup_asset_name(self._latest) if self._is_setup else None)
         self._next_idx = 0
         self._racers = {}                # QNetworkReply -> bytearray（各源独立缓冲）
         self._recv = {}                  # QNetworkReply -> 已收字节数（给进度条挑"领先者"）
+        self._partial = bytearray()      # 跨源续传：已确认的前缀
+        self._partial_len = 0
+        self._resume_from = {}
         self._btn_now.setEnabled(False)
         self._btn_later.setEnabled(False)
         self._btn_repo.setEnabled(False)
@@ -718,59 +799,118 @@ class UpdateDialog(QDialog):
         吞吐）。串行时一旦第一条慢，用户就得盯着进度条干等（旧逻辑靠 8 秒看门狗
         兜，仍然要浪费 8 秒）。现在同时起两条、谁先下完谁算数，另一条立即中断。
         内存代价：2 × 包体（约 60MB）峰值，下完立刻释放。
+
+        ⛔ 源链只往前走、**不回绕**（2026-12-03）：旧逻辑在链尾把
+        ``_next_idx`` 清零重来，等于把刚被判死的源再下一遍 —— 配上停滞看门狗
+        就是"永远在下、永远下不完"。现在 ``_next_idx`` 一旦超过链长就彻底
+        判失败，让用户看到明确原因。
         """
         if self._next_idx >= len(self._urls):
-            self._download_pass += 1
-            self._next_idx = 0
-            if self._download_pass >= DOWNLOAD_PASSES:
-                self._download_failed("所有下载源都失败了（镜像与直连都试过）")
-                return
-            self._status.setText("下载失败，正在自动重试…")
-        batch = self._urls[self._next_idx:self._next_idx + RACERS_PER_BATCH]
+            self._download_failed("所有下载源都失败了（镜像与直连都试过）")
+            return
+        # ⛔ 续传时**一次只起一条源**（2026-12-03）：断点只有一个，两条源
+        #    并行各自从 offset 起跑会各下一份、白费带宽（而且慢网下这恰恰是
+        #    用户最缺的资源）。没断点时仍允许并行抢跑——那是"谁快用谁"。
+        width = 1 if self._partial_len > 0 else RACERS_PER_BATCH
+        batch = self._urls[self._next_idx:self._next_idx + width]
         self._next_idx += len(batch)
         for url in batch:
             self._launch_racer(url)
 
     def _launch_racer(self, url: str) -> None:
+        """起一条下载源。若手上已有"半截包"，就用 Range 只取剩下的部分。
+
+        ⛔ 为什么要跨源续传（2026-12-03，用户："不开代理也要顺利**快速**下载"）：
+        国内镜像的单连接吞吐经常只有 60~200KB/s，48MB 要 4~13 分钟；而它随时
+        可能中途停住。没有续传时，停一次就得**从 0 重来**（连同 8 秒看门狗等待），
+        用户的体感就是"永远下不完"。有续传后进度是单调递增的：换了镜像也从
+        断点接着下。
+
+        续传的前提是**字节必须对齐**：保存的半截包 `_partial` 与它的长度
+        `_partial_len` 绑定，所有源都追加到同一个缓冲区，因此任一时刻
+        ``_partial[:len]`` 就是文件的前 len 字节。用 Range 取 ``len-`` 即可
+        无缝接上。若某条源**忽略 Range、回了 200 整包**，那就整包替换缓冲区
+        （而不是把整包追加到半截后面 —— 那会拼出一个哈希永远对不上的怪文件）。
+        """
         host = url.split("/")[2]
         request = QNetworkRequest(QUrl(url))
         request.setTransferTimeout(0)            # 大文件不设整体超时，靠看门狗换源
         request.setAttribute(QNetworkRequest.RedirectPolicyAttribute,
                              QNetworkRequest.RedirectPolicy.NoLessSafeRedirectPolicy)
+        resume_from = self._partial_len
+        if resume_from > 0:
+            request.setRawHeader(b"Range", f"bytes={resume_from}-".encode())
         reply = self._nam.get(request)
+        # 每条源各自的"本次新增"缓冲：只有胜出/被采纳时才合并进 _partial，
+        # 这样并行两路不会互相污染（两路都在写同一个 bytearray 会拼出错位数据）。
         self._racers[reply] = bytearray()
         self._recv[reply] = 0
+        self._resume_from[reply] = resume_from
         reply.downloadProgress.connect(
             lambda got, total, r=reply: self._on_racer_progress(r, got, total))
         reply.finished.connect(lambda r=reply: self._on_racer_finished(r))
         self._stall.start(STALL_MS)
-        self._status.setText(
-            f"正在下载更新（{len(self._racers)} 路并行 · {host}）…")
+        if resume_from:
+            self._status.setText(
+                f"正在续传（已下 {resume_from / 1e6:.1f} MB，{len(self._racers)} 路 · {host}）…")
+        else:
+            self._status.setText(
+                f"正在下载更新（{len(self._racers)} 路并行 · {host}）…")
 
     def _on_racer_progress(self, reply, received: int, total: int) -> None:
+        """进度回调。``received`` 是**本条请求**收到的字节；续传时要加上起点。"""
         if reply not in self._racers:
             return
         self._recv[reply] = max(received, self._recv.get(reply, 0))
         self._stall.start(STALL_MS)              # 有字节进来 = 至少一条活着
-        lead = max(self._recv.values())
+        lead_reply = max(self._recv, key=lambda r: self._recv[r])
+        lead = self._recv[lead_reply]
+        offset = self._resume_from.get(lead_reply, 0)
+        # 续传时 total 是"剩余部分"的长度，全局总量 = offset + total
         lead_total = total if received >= lead else 0
-        if lead_total > 0:
-            self._progress.setValue(int(lead * 100 / lead_total))
-            self._status.setText(f"正在下载更新… {lead / 1e6:.1f} / "
-                                 f"{lead_total / 1e6:.1f} MB"
+        grand_total = (offset + lead_total) if lead_total > 0 else 0
+        pos = offset + lead
+        if grand_total > 0:
+            self._progress.setRange(0, 100)
+            self._progress.setValue(min(100, int(pos * 100 / grand_total)))
+            self._status.setText(f"正在下载更新… {pos / 1e6:.1f} / "
+                                 f"{grand_total / 1e6:.1f} MB"
                                  f"（{len(self._racers)} 路并行）")
         else:
             self._progress.setRange(0, 0)
-            self._status.setText(f"正在下载更新… {lead / 1e6:.1f} MB")
+            self._status.setText(f"正在下载更新… {pos / 1e6:.1f} MB")
 
     def _on_stall(self) -> None:
-        """看门狗：整批连续 STALL_MS 没有新字节 → 全部放弃，换下一批。"""
+        """看门狗：整批连续 STALL_MS 没有新字节 → 全部放弃，换下一批。
+
+        ⛔⛔ 这里曾经是个**必然死锁**（2026-12-03，用户报「下载不了」）：
+        原来只调 `_abort_racers()` 就完了 —— 而 `_abort_racers` 会
+        `disconnect()` 掉 `finished` 并清空 `_racers`，于是**没有任何代码路径
+        能再走到 `_start_batch()`**。表现：状态永远停在「正在下载更新…」、
+        进度条定格、三个按钮全禁用，用户只能任务管理器强杀。
+        R113 复现：内部三家镜像里有域名已失效的，停滞一旦发生就 100% 撞上。
+        规则：凡是"放弃当前批次"的出口，必须同时负责"决定下一步去哪"。
+        """
         if not self._racers:
             return
         app_log.info("下载停滞，换下一批源")
         self._abort_racers()
+        self._progress.setValue(0)
+        self._progress.setRange(0, 100)
+        self._start_batch()
 
-    def _abort_racers(self) -> None:
+    def _abort_racers(self, keep_partial: bool = True) -> None:
+        """掐掉所有在跑的源。``keep_partial=False`` 用于"已成功/已放弃"的收尾。
+
+        ⛔ 掐之前必须先把已收到的字节**存进断点**（`keep_partial=True`）：
+        这是续传能接上的唯一依据。中止时机包括停滞换源、胜出后中断另一路、
+        以及窗口关闭。丢掉这段就等于把用户已经等到的进度扔了。
+        """
+        if keep_partial and self._racers:
+            best = max(self._racers, key=lambda r: len(self._racers[r]))
+            if len(self._racers[best]) > self._partial_len:
+                self._partial = bytearray(self._racers[best])
+                self._partial_len = len(self._partial)
         self._stall.stop()
         for reply in list(self._racers):
             try:
@@ -782,27 +922,69 @@ class UpdateDialog(QDialog):
                 pass
         self._racers.clear()
         self._recv.clear()
+        self._resume_from.clear()
 
     def _on_racer_finished(self, reply) -> None:
         if reply not in self._racers:
             return                        # 已被别人胜出后清掉
         buf = self._racers.pop(reply)
+        offset = self._resume_from.pop(reply, 0)
         self._recv.pop(reply, None)
         error = reply.error()
         tail = bytes(reply.readAll()) if error == QNetworkReply.NetworkError.NoError else b""
+        code = reply.attribute(
+            QNetworkRequest.Attribute.HttpStatusCodeAttribute) or 0
         reply.deleteLater()
         if error == QNetworkReply.NetworkError.NoError:
             buf += tail
         host = reply.url().host() if hasattr(reply, "url") else "?"
-        ok, why = ((False, "空响应") if not buf
-                   else verify_integrity(bytes(buf), self._sha256, self._size))
+
+        # ---- 跨源续传的拼接（2026-12-03）------------------------------------
+        # ① 请求了 Range（offset>0）且服务端回 206 → 这截是"文件的 [offset:]"，
+        #    接到断点后面即可。
+        # ② 请求了 Range 但服务端**忽略 Range 回了 200 整包** → buf 是完整文件，
+        #    直接整包替换断点（绝不能追加，否则前面那截会被算两遍）。
+        # ③ 根本没请求 Range（offset==0）→ buf 就是从头开始的完整文件。
+        if offset > 0 and code == 206:
+            candidate = bytes(self._partial[:offset]) + bytes(buf)
+        else:
+            candidate = bytes(buf)
+            if offset > 0 and code == 200:
+                app_log.info(f"{host} 忽略了 Range，改用它回的整包")
+
+        is_empty = not candidate
+        ok, why = ((False, "空响应") if is_empty
+                   else verify_integrity(candidate, self._sha256, self._size))
+
+        # 没下完但已收到一段（连接断了/被看门狗掐了）：把这段存成新断点，
+        # 让下一条源从这儿接着下，而不是回 0 重来。
+        if not ok and not is_empty and _incomplete(candidate, self._size):
+            if len(candidate) > self._partial_len:
+                self._partial = bytearray(candidate)
+                self._partial_len = len(candidate)
+            app_log.info(f"{host} 收到 {len(candidate) / 1e6:.1f}MB 后中断，"
+                         f"断点已保存，换源续传")
+            if not self._racers:         # 本批都结束了 → 下一批接着续
+                self._progress.setRange(0, 100)
+                self._start_batch()
+            return
+
+        # ⛔ 没有校验值就别下了（2026-12-03）：`verify_integrity` 在没有 sha256、
+        #    也没有 size 时永远回"服务端没提供本版的校验值"。这时**每一条源都要
+        #    先把整个 48MB 下进内存再被判废**，用户看到的就是"进度条一直走、
+        #    走完就重来、永远装不上"。这种失败与源无关，换源毫无意义 ——
+        #    当场停下并说清楚原因，别让用户白等。
+        if not ok and not is_empty and _no_checksum(why):
+            app_log.info(f"放弃下载：{why}")
+            self._abort_racers(keep_partial=False)
+            self._download_failed(why)
+            return
         if ok:
-            self._stall.stop()
-            self._abort_racers()
+            self._abort_racers(keep_partial=False)
             self._progress.setRange(0, 100)
             self._progress.setValue(100)
             self._status.setText("校验通过，正在准备安装…")
-            self._apply(bytes(buf))
+            self._apply(candidate)
             return
         app_log.info(f"更新包这条源不可用（{host}：{why}），继续等/换下一批")
         if not self._racers:             # 本批全部失败 → 下一批

@@ -1896,6 +1896,42 @@ def check_updater(app: QApplication) -> None:
         "空哈希不该出现在结果里"
     assert parse_version_file("不是版本文件") is None, "垃圾输入应返回 None"
 
+    # 1b) ⛔⛔ 哈希写法的**兼容性**（2026-12-03，用户报「更新下载不了」的根因）
+    #     发布脚本/手工把哈希写成多行括号形式后，旧正则静默返回 None →
+    #     下载侧拿不到校验值 → 每个源下完 48MB 全被判废 → 用户永远装不上。
+    #     三种写法都必须解析出同一个哈希，这才是"不再踩"的保证。
+    _sha = "db5f019ea2f6a590a8bc8de91f17ed3a238b9ad8133aa856edd477fa6a1904cf"
+    _setup = "13dbf181f1d2bdcda557da8019ff5b9bf49f9eb486c2272edd1cf36993b8943d"
+    for _label, _text in (
+        ("单行", f'VERSION = "3.0"\nLATEST_EXE_SHA256 = "{_sha}"\n'),
+        ("多行括号", f'VERSION = "3.0"\nLATEST_EXE_SHA256 = (\n    "{_sha}"\n)\n'),
+        ("方括号", f'VERSION = "3.0"\nLATEST_EXE_SHA256 = [\n    "{_sha}"\n]\n'),
+        ("单引号哈希", f'VERSION = "3.0"\nLATEST_EXE_SHA256 = \'{_sha}\'\n'),
+    ):
+        _got = parse_version_file(_text) or {}
+        assert _got.get("sha256") == _sha, (
+            f"哈希 {_label} 写法解析失败（这正是「下载不了」的原因）：{_got}")
+    # 两个常量都要认，且不得互相串味（多行解析最容易把下一个常量吞进来）
+    _both = parse_version_file(
+        f'VERSION = "3.0"\nLATEST_EXE_SHA256 = (\n    "{_sha}"\n)\n'
+        f'LATEST_SETUP_SHA256 = (\n    "{_setup}"\n)\n') or {}
+    assert _both.get("sha256") == _sha, f"exe 哈希被串味：{_both.get('sha256')}"
+    assert _both.get("setup_sha256") == _setup, \
+        f"setup 哈希被串味：{_both.get('setup_sha256')}"
+    # 仓库里**真实的** version.py 必须能解析出两个哈希（发布脚本写回后即验证）
+    _real = os.path.join(os.path.dirname(os.path.abspath(__file__)), "version.py")
+    with open(_real, encoding="utf-8") as _f:
+        _real_info = parse_version_file(_f.read()) or {}
+    assert _real_info.get("version"), "仓库 version.py 解析不出 VERSION"
+    if _real_info.get("sha256") is None:
+        # 允许"刚升版本、尚未写回哈希"的状态，但一旦写了就必须解析得出来
+        import re as _re
+        with open(_real, encoding="utf-8") as _f:
+            _has_hash = bool(_re.search(r'LATEST_EXE_SHA256\s*=', _f.read()))
+        assert not _has_hash, (
+            "version.py 里写了 LATEST_EXE_SHA256 却解析不出 64 位哈希 —— "
+            "格式变了而解析器没跟上（历史上就是这条把更新卡死的）")
+
     # 2) tag JSON 解析 + 版本比较：数值序（1.10 > 1.9）与同版本不误报
     tags = _json.dumps([{"name": "v1.10"}, {"name": "v1.9"}, {"name": "垃圾"}])
     assert version_tuple(parse_tags_json(tags)["version"]) == (1, 10), \
@@ -1932,23 +1968,41 @@ def check_updater(app: QApplication) -> None:
     assert all(src[1].startswith("https://") for src in sources), \
         "版本源必须都是 https"
     mirrors = [src for src in sources if src[3]]
-    assert len(mirrors) >= 4, f"镜像源太少：{[m[0] for m in mirrors]}"
+    # ⛔ 数量不是目的，"总有一条活着"才是（2026-12-03）：原来钉 `>= 4`，
+    #    但表里曾有 3 条是**域名已失效**的死源 —— 数量达标、实际只剩 2 条能用，
+    #    用户还是下不动。红线改成两条：
+    #      ① 至少留 3 条（单条挂掉不至于全灭，这是冗余下限，不是审美）；
+    #      ② 每条都必须**域名可解析**（死域名当场抓出来，别靠数量蒙混）。
+    assert len(mirrors) >= 3, (
+        f"镜像源少于 3 条，失去冗余：{[m[0] for m in mirrors]}"
+        "（加源前先用真实资产地址验 206，见 updater.MIRROR_PREFIXES 注释）")
+    import socket
+    dead = []
+    for _name, _url, _parser, _prefix in mirrors:
+        host = _url.split("//", 1)[-1].split("/", 1)[0]
+        try:
+            socket.getaddrinfo(host, 443, socket.AF_INET)
+        except OSError as exc:
+            dead.append(f"{host}（{exc.__class__.__name__}）")
+    assert not dead, (
+        f"以下镜像域名已无法解析，必须从 MIRROR_PREFIXES 里删掉：{dead}")
 
     # 下载源链：镜像在前（≥4 条）、GitHub 直连兜底；tag 要出现在 URL 里
     urls = release_download_urls("v1.6")
     direct = "https://github.com/Charlie-lee123/CQUFSAEbatteryteam/releases/download/v1.6/SerialAssistant.exe"
-    assert len(urls) >= 5, f"下载源太少：{urls}"
+    assert len(urls) >= 4, f"下载源太少：{urls}"
     assert urls[-1] == direct, f"末源必须是直连：{urls[-1]}"
     assert all(url.endswith(direct) for url in urls[:-1]), \
         f"镜像源必须是「前缀 + 直连地址」的形式：{urls[:3]}"
 
     # 测速胜出的镜像会被提到最前面（下载从它起跑）
-    from updater import best_prefix, note_best_prefix
-    note_best_prefix("https://hub.gitmirror.com/")
-    assert release_download_urls("v1.6")[0] == "https://hub.gitmirror.com/" + direct, \
-        "最快镜像没有被排到第一位"
+    from updater import MIRROR_PREFIXES, best_prefix, note_best_prefix
+    probe_mirror = MIRROR_PREFIXES[-1]      # 拿最后一条，验证"它被提到第一位"
+    note_best_prefix(probe_mirror)
+    assert release_download_urls("v1.6")[0] == probe_mirror + direct, \
+        f"最快镜像没有被排到第一位（期望 {probe_mirror}）"
     note_best_prefix(None)          # 空值不得覆盖已有选择
-    assert best_prefix() == "https://hub.gitmirror.com/", \
+    assert best_prefix() == probe_mirror, \
         "note_best_prefix(None) 不该清掉已知的最快镜像"
 
     # 4) 完整性校验：哈希/大小/无信息 三条路径
@@ -1991,6 +2045,37 @@ def check_updater(app: QApplication) -> None:
         assert dlg.result() == dlg.DialogCode.Rejected
     finally:
         dlg.close()
+
+    # 6b) ⛔⛔ 下载链的三个"必死"缺陷各一条回归（2026-12-03 用户报「下载不了」）：
+    #     ① 停滞看门狗只 abort、不续批 → 三个按钮永久禁用，只能任务管理器强杀；
+    #     ② 源链走到头会 _next_idx=0 回绕 → 永远在下、永远下不完；
+    #     ③ 哈希缺失时每条源都白下整个 48MB 才判废。
+    #     这里用静态判据（读源码结构）而不是打真网：跑得快、不依赖网络，
+    #     且这三点都属于"逻辑结构"，一旦被改回去必须立刻报红。
+    import inspect as _insp
+    _src_abort = _insp.getsource(type(dlg)._abort_racers)
+    assert "partial" in _src_abort, \
+        "_abort_racers 不再保存断点 → 续传失效（用户要重下整个 48MB）"
+    _src_stall = _insp.getsource(type(dlg)._on_stall)
+    assert "_start_batch" in _src_stall, (
+        "_on_stall 掐掉源之后没有 _start_batch → 下载永久卡死（三个按钮全禁用）。"
+        "这是 2026-12-03 用户「下载不了」的直接形态，绝不许改回去。")
+    _src_batch = _insp.getsource(type(dlg)._start_batch)
+    assert "_next_idx = 0" not in _src_batch, (
+        "_start_batch 又把 _next_idx 清零了 → 源链回绕，会一直重下刚判死的源")
+    _src_fin = _insp.getsource(type(dlg)._on_racer_finished)
+    assert "_no_checksum" in _src_fin, (
+        "少了「没有校验值就当场停」的判据 → 每条源都要白下整个包才被判废")
+    assert "_incomplete" in _src_fin, "少了「没下完→存断点续传」的分支"
+    _src_launch = _insp.getsource(type(dlg)._launch_racer)
+    assert "Range" in _src_launch, "续传请求没有带 Range 头"
+    # 无校验值时换源毫无意义：判据函数必须认得这句提示
+    from updater import _incomplete as _inc, _no_checksum as _nck
+    assert _nck("服务端没有提供本版的校验值（可能正在发布），请稍后再试")
+    assert not _nck("哈希不符（期望 aa…，实得 bb…）"), \
+        "哈希不符不该被当成「没有校验值」（那是坏包，不能继续续传）"
+    assert _inc(b"x" * 10, 100) and not _inc(b"x" * 100, 100), \
+        "_incomplete 的长度判据不对（会把下完的包当没下完，无限续传）"
 
     # 7) 安装器接管更新（第 5 项）：安装包资产名 / 版本文件里的 setup 哈希 /
     #    安装版判定 / 下载源链按需换成 setup
