@@ -263,12 +263,11 @@ _GAUSSIAN_ERROR: str | None = None      # 供探针断言（⛔ 不许再静默�
 
 
 def _gaussian(pix, sigma):
-    """真高斯模糊，``pix`` 可为 QPixmap 或 uint8 (h,w,4) ndarray（返回同类型）。
+    """真高斯模糊（numpy 可分离卷积，**不依赖 cv2/scipy**）。
 
+    ``pix`` 可为 QPixmap 或 uint8 (h,w,4) ndarray（返回同类型）。
     ndarray 形态供 ``_preheat`` 线程池并行调用：numpy 卷积释放 GIL，
     QPixmap/QImage 仍只在主线程构造（Qt 非线程安全）。
-    """
-    """真高斯模糊（numpy 可分离卷积，**不依赖 cv2/scipy**）。
 
     ⛔ 之前用 cv2 只为这一句话，代价是 41.5MB（cv2.pyd 29.1 + ffmpeg 12.4），
     是 onefile 冷启动慢的主因；用户 2026-11-04「可以砍掉，planA 以后也重写」。
