@@ -131,6 +131,16 @@ def _h_port_open(p: dict, ctx: dict) -> dict:
                         {"available": sorted(names)[:20]})
     overrides = {key: p[key] for key in
                  ("baudrate", "bytesize", "parity", "stopbits") if key in p}
+    # ⛔ 必须先挂起回包再发起建链：_open_port() 里的 _abort_open()（例如串口参数
+    # 不合法）会同步走 open_failed 信号；晚注册就会把真实失败吞掉，退化成
+    # 15 秒 OPENTIMEOUT。没有 request_id（selftest / 直调）时跳过，走兜底即可。
+    request_id = str(ctx.get("request_id") or "")
+    if request_id:
+        try:
+            from cli_control import control
+            control.register_pending(request_id, "port.open")
+        except Exception:                                 # noqa: BLE001 - 通道缺席时兜底
+            pass
     window._open_port(port, overrides=overrides)
     return _ok({"port": port, "link_mode": state["link_mode"],
                 "baudrate": p.get("baudrate", 0), "state": "connecting"})
@@ -181,7 +191,14 @@ def _h_port_send(p: dict, ctx: dict) -> dict:
                         f"单次最多 {MAX_PAYLOAD} 字节（收到 {len(payload)}）")
     sender = getattr(window, "_cli_send_bytes", None)
     if callable(sender):
-        sender(payload, record_history=False)
+        # 门面自己已经按 _port_state 挡过一轮，但 GUI 侧 _cli_send_bytes 才持有
+        # 真实状态（worker 类型、空 payload）；它返回 False 必须原样报 Refused，
+        # 不能假装发送成功。
+        if not sender(payload, record_history=False):
+            ble = ("ble" in state["link_mode"].lower()
+                   or "蓝牙" in state["link_mode"])
+            return _refused("BLE_READONLY" if ble else "NO_PORT",
+                            "GUI 拒绝发送（串口未开或蓝牙广播只读）")
     else:
         worker = state["worker"]
         if worker is None:
@@ -193,10 +210,12 @@ def _h_port_send(p: dict, ctx: dict) -> dict:
 
 # ---------------------------------------------------------------- 录制状态机
 class Recorder:
-    """录制状态机（线程不安全；调用方 GUI 保证同一线程 feed/start/stop）。
+    """进程内录制状态机，仅供 selftest 通过 ``ctx["recorder"]`` 注入。
 
-    ⛔ 这是**唯一的**状态源：GUI 的 ``_feed_export`` 只需调 :func:`feed_recorder`，
-    不要另起一套标志位。``rx_recorder.py`` 若存在，只是把本类包装成 GUI 钩子。
+    ⛔ 生产路径**不用**本类：``_RECORDER`` 是 :class:`_GuiRecorder`，状态归
+    ``rx_recorder.recorder`` 单例所有。本类保留是因为 it 返回 ``{ok,data,error}``
+    信封，是测 ``_h_record_start/_h_record_stop`` 分支的最小 fake；不要在 GUI
+    代码里直接实例化它，否则会出现两套录制状态。
     """
 
     def __init__(self) -> None:
@@ -263,11 +282,61 @@ class Recorder:
         })
 
 
-_RECORDER = Recorder()
+class _GuiRecorder:
+    """生产录制适配器：把 ``rx_recorder.recorder`` 包成 ``{ok,data,error}``。
+
+    ⛔ 惰性解析实现（顶层不 import rx_recorder）—— CLI 进程不许加载 GUI 依赖。
+    本类**不持有状态**，唯一的录制状态在 rx_recorder 单例里；这里只把它的
+    异常语义翻译成动作层的 Refused/UsageError，保持 ``call()`` 返回同构。
+    """
+
+    def __init__(self, impl=None) -> None:
+        self._impl_obj = impl
+
+    def _impl(self):
+        if self._impl_obj is None:
+            import rx_recorder
+            self._impl_obj = rx_recorder.recorder
+        return self._impl_obj
+
+    def start(self, path: str, *, append: bool = False, vehicle: str = "") -> dict:
+        """start 并返回信封；重复/已存在/IO 失败分别映射成 Refused/OpenFailed。"""
+        try:
+            summary = self._impl().start(path, append=append,
+                                         vehicle=vehicle or None)
+        except RuntimeError as exc:
+            return _refused("ALREADY_RECORDING", str(exc))
+        except FileExistsError as exc:                     # OSError 子类，必须先接
+            return _refused("PATH_EXISTS", str(exc))
+        except OSError as exc:
+            return _error("OpenFailed", str(exc))
+        return _ok(summary)
+
+    def feed(self, text: str, stamp: str = "") -> int:
+        """喂一帧；rx_recorder 的 bool 结果折算成字节计数语义（1/0）。"""
+        try:
+            return 1 if self._impl().feed(text, stamp or None) else 0
+        except Exception:                                  # noqa: BLE001 - 热路径不抛
+            return 0
+
+    def stop(self, recording_id: str = "") -> dict:
+        """stop 并返回信封；不匹配/未录制都映射成 Refused NO_RECORDING。"""
+        try:
+            summary = self._impl().stop(recording_id or None)
+        except ValueError as exc:
+            return _refused("NO_RECORDING", str(exc))
+        except Exception as exc:                           # noqa: BLE001 - 异常隔离
+            return _error(type(exc).__name__, str(exc))
+        if not summary.get("stopped"):
+            return _refused("NO_RECORDING", "当前没有在录制")
+        return _ok(summary)
+
+
+_RECORDER = _GuiRecorder()
 
 
 def feed_recorder(text: str, stamp: str = "") -> int:
-    """GUI 侧 ``_feed_export`` 的唯一录制钩子（不录时零成本返回 0）。"""
+    """GUI 侧 ``_feed_export`` 的兼容钩子（现在直接落到 rx_recorder 单例）。"""
     return _RECORDER.feed(text, stamp)
 
 

@@ -9461,8 +9461,9 @@ class _ActFakeWindow:
         self._worker = None
         self._port_connected = False
 
-    def _cli_send_bytes(self, payload: bytes, *, record_history: bool = False) -> None:
+    def _cli_send_bytes(self, payload: bytes, *, record_history: bool = False) -> bool:
         self.sent.append(payload)
+        return True
 
 
 def _act_ctx(window=None, **extra):
@@ -9698,6 +9699,42 @@ def check_act_port_send() -> None:
     hexed = action_api.call("port.send", {"hex": "41 44"}, ctx=ctx)
     assert hexed["ok"] and hexed["data"]["hex"] == "4144", hexed
 
+    # GUI 侧 _cli_send_bytes 才持有真实状态；返回 False 必须报 Refused 而不是成功
+    class _RejectingWindow(_ActFakeWindow):
+        def _cli_send_bytes(self, payload, *, record_history=False) -> bool:
+            return False
+
+    rejected = action_api.call(
+        "port.send", {"data": "AT"},
+        ctx=_act_ctx(_RejectingWindow(worker=object(), connected=True)))
+    assert rejected["error"]["type"] == "Refused", rejected
+    assert rejected["error"]["reason"] == "NO_PORT", rejected
+
+
+def check_act_port_open_pending() -> None:
+    """port.open 必须先 register_pending 再建链；同步 _abort_open 也不会丢包。"""
+    import sys
+    import types
+    import action_api
+
+    calls: list[tuple] = []
+    fake_control = types.SimpleNamespace(
+        register_pending=lambda rid, action: calls.append((rid, action)) or True)
+    saved = sys.modules.get("cli_control")
+    sys.modules["cli_control"] = types.SimpleNamespace(control=fake_control)
+    try:
+        window = _ActFakeWindow()
+        result = action_api.call(
+            "port.open", {"port": "COM3"}, ctx=_act_ctx(window, request_id="req-123"))
+        assert result["ok"], result
+        assert calls == [("req-123", "port.open")], calls
+        assert window.opened == [("COM3", {})], window.opened
+    finally:
+        if saved is None:
+            sys.modules.pop("cli_control", None)
+        else:
+            sys.modules["cli_control"] = saved
+
 
 def check_act_recorder() -> None:
     """录制状态机：3 帧落盘行数/字节数正确；重复 start 与 .. 路径被拒。"""
@@ -9729,6 +9766,58 @@ def check_act_recorder() -> None:
                               ctx=_act_ctx(recorder=recorder))
         assert bad["error"]["type"] == "Refused", bad
         assert bad["error"]["reason"] == "INVALID_PATH", bad
+
+
+def check_act_gui_recorder_adapter() -> None:
+    """生产适配器：rx_recorder 的异常/幂等语义翻成动作层 {ok,data,error}。"""
+    import action_api
+
+    class _FakeImpl:
+        def __init__(self) -> None:
+            self.active = False
+            self.frames = 0
+
+        def start(self, path, *, append=False, vehicle=None):
+            if self.active:
+                raise RuntimeError("已有录制在进行中")
+            if path.endswith("exists.txt"):
+                raise FileExistsError(path)
+            if path.endswith("bad.txt"):
+                raise OSError("打不开")
+            self.active = True
+            return {"recording_id": "r" * 12, "path": path, "started_at": "t",
+                    "append": bool(append), "vehicle": vehicle or ""}
+
+        def feed(self, text, stamp=None) -> bool:
+            if not self.active:
+                return False
+            self.frames += 1
+            return True
+
+        def stop(self, recording_id=None):
+            if not self.active:
+                if recording_id:
+                    raise ValueError("recording_id 不匹配")
+                return {"stopped": False}
+            if recording_id and recording_id != "r" * 12:
+                raise ValueError("recording_id 不匹配")
+            self.active = False
+            return {"stopped": True, "path": "x", "frames": self.frames, "bytes": 2}
+
+    impl = _FakeImpl()
+    adapter = action_api._GuiRecorder(impl)
+    started = adapter.start("a.txt")
+    assert started["ok"] and started["data"]["recording_id"] == "r" * 12, started
+    assert adapter.feed("A\n") == 1
+    assert adapter.feed("B\n") == 1
+    assert adapter.start("b.txt")["error"]["reason"] == "ALREADY_RECORDING"
+    stopped = adapter.stop("r" * 12)
+    assert stopped["ok"] and stopped["data"]["frames"] == 2, stopped
+    assert adapter.start("exists.txt")["error"]["reason"] == "PATH_EXISTS"
+    assert adapter.start("bad.txt")["error"]["type"] == "OpenFailed"
+    assert adapter.stop()["error"]["reason"] == "NO_RECORDING"
+    assert adapter.stop("r" * 12)["error"]["reason"] == "NO_RECORDING"
+    assert adapter.feed("C\n") == 0
 
 
 def check_act_link_protocol() -> None:
@@ -9917,7 +10006,9 @@ CHECKS = [
     ("ACT vehicle.select 校验", check_act_vehicle_select),
     ("ACT port.open 仲裁决策表", check_act_port_arbitration),
     ("ACT port.send 校验", check_act_port_send),
+    ("ACT port.open 挂起回包", check_act_port_open_pending),
     ("ACT 录制状态机", check_act_recorder),
+    ("ACT 生产录制适配器", check_act_gui_recorder_adapter),
     ("ACT cli_link 协议", check_act_link_protocol),
     ("ACT cli/2 envelope 与审计", check_act_envelope_and_audit),
     ("ACT CLI 缺 --yes 门控", check_act_yes_gate_cli),
