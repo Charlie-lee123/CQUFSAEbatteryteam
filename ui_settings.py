@@ -2202,6 +2202,21 @@ class SettingsDialog(QDialog):
         self._custom_widgets: dict[str, QWidget] = {}
         self._custom_rows: dict[str, tuple[QLabel, QWidget]] = {}
 
+        # V3.1：CLI 控制开关放在下面的「数据管理」区（和日志 / 会话库 /
+        # 协议 / MCP 同区）。这里先建好并登记，等那一节再 addRow；
+        # _build_custom_section 按 _prebuilt 跳过它，不会重复生成一行。
+        _ctl_spec = next((s for s in customization.specs()
+                          if s["key"] == "cli_control"), None)
+        if _ctl_spec is not None:
+            self._cli_toggle = Switch("")
+            self._cli_toggle.setFont(ui_font(11.0))
+            self._cli_toggle.setChecked(bool(customization.get("cli_control")))
+            self._cli_toggle.set_accessible_label(_ctl_spec["label"],
+                                                  _ctl_spec.get("tip", ""))
+            if _ctl_spec.get("tip"):
+                self._cli_toggle.setToolTip(_ctl_spec["tip"])
+            self._custom_widgets["cli_control"] = self._cli_toggle
+
         # 2026-11-03 用户：「不要喧宾夺主，把车辆信息放在设置界面的最上面」——
         # 车辆（电池箱）是整个接收区排版的**前提**，放第一屏；主题/材质/开屏动画
         # 都排到它后面。
@@ -2480,6 +2495,9 @@ class SettingsDialog(QDialog):
 
         # 「MCP Service」：把 MCP 服务交给 Agent 的入口（2.1 新增，2.2 起这么叫）
         self._build_mcp_section(form)
+
+        # V3.1：本地控制通道开关（默认关，需用户手动打开）
+        self._build_cli_control_section(form)
 
         # 所有值框的文字**水平居中**（用户 2026-11-29 截图「把这种数据都放正中心」）。
         # 放在这里而不是逐个控件调用：本节所有值框都该是同一个观感，逐处手写
@@ -4473,7 +4491,9 @@ class SettingsDialog(QDialog):
         # 已经提前到「主题」一节、这里不建行的 key（与下方循环里的 continue 一致）
         # 2026-11-27「个性化」：anim_fps 已提前到开屏节之后生成（见 _build_ui），
         # 这里跳过；原「动画」组因此没有 rendered key，不再插标题。
-        _prebuilt = ("material", "volt_rows", "temp_rows", "anim_fps")
+        # cli_control 的开关手建在「数据管理」区（见 _build_ui 的登记处）。
+        _prebuilt = ("material", "volt_rows", "temp_rows", "anim_fps",
+                     "cli_control")
         _ordered_keys: list[str] = []
         _caption_before: dict[str, str] = {}
         for _group_title, _keys in _active_groups:
@@ -4551,7 +4571,9 @@ class SettingsDialog(QDialog):
             _cap = _caption_before.get(spec["key"])
             if _cap is not None:
                 self._section_header(form, _cap)
-            if spec["key"] in ("material", "volt_rows", "temp_rows", "anim_fps"):
+            if spec["key"] in ("material", "volt_rows", "temp_rows", "anim_fps",
+                               "cli_control"):
+                # cli_control 的开关手建在「数据管理」区；
                 # 「动画帧率」已在「个性化」节里提前生成；
                 # 「界面材质」已在「主题 / 界面材质 / 材质效果」那一组里生成；
                 # 「电压/温度数据行数」已提到主题**上方**（见 _build_theme_section
@@ -5472,6 +5494,34 @@ class SettingsDialog(QDialog):
                      "cmb_theme", "cmb_material", "cmb_splash",
                      "spin_vehicle_modules"):
             apply(getattr(self, attr, None))
+
+    # -------------------------------------------------------- 本地控制通道
+
+    def _build_cli_control_section(self, form: QFormLayout) -> None:
+        """数据管理区最后一节：V3.1 动作 CLI 的总开关（默认关闭）。
+
+        控件在 ``_build_ui`` 开头就建好并登记进 ``_custom_widgets``，确定时的
+        取值走统一的 ``custom_values()``；这里只负责把它摆到数据管理区。
+        """
+        toggle = getattr(self, "_cli_toggle", None)
+        if toggle is None:
+            return
+        self._section_header(form, "本地控制通道")
+        # ⛔ 完整名称必须是一枚真实 QLabel（自测按注册表 label 逐项查行标签，
+        #    也便于无障碍读屏）。但 QFormLayout 的**标签列宽 = 全表最宽标签**，
+        #    把这 14 个字直接放进 LabelRole 会把表单从 473 顶到 480，破坏
+        #    「界面按钮网格刚好一行四个」的宽度契约 —— 所以短名占标签列，
+        #    完整名做成字段区内的小字，开关排在它右边。
+        holder = QWidget()
+        row = QHBoxLayout(holder)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(10)
+        full_name = QLabel("允许命令行控制（CLI/AI）")
+        full_name.setObjectName("groupCaption")
+        full_name.setFont(ui_font(10.5))
+        row.addWidget(toggle)
+        row.addWidget(full_name)
+        form.addRow(self._label("命令行"), holder)
 
     # -------------------------------------------------------- MCP Service
 

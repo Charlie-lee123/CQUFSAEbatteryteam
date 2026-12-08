@@ -139,7 +139,12 @@ a = Analysis(
                    # 同 --mcp-serve：cli 只在 main.py 的早分发块里被 import，
                    # PyInstaller 静态分析看不到；cli_io 是它的函数内依赖。
                    # ⛔ 漏收会让用户拿到 exe 后 --cli 报 "No module named cli"。
-                   'cli', 'cli_io'],
+                   'cli', 'cli_io',
+                   # ---- V3.1 动作层（--cli act / GUI 本地控制通道）----
+                   # cli_link / action_api 由 cli 函数内 import；cli_control 由
+                   # MainWindow.__init__ 函数内 import；rx_recorder 虽是模块级
+                   # import，但显式列出便于 PYZ 验签时一眼核对四个新模块。
+                   'action_api', 'cli_link', 'cli_control', 'rx_recorder'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

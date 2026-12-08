@@ -58,6 +58,7 @@ import drv_assist
 import perf_mode
 import rx_export
 import rx_protocol
+import rx_recorder
 import rx_store
 import soc_est
 import soc_feed
@@ -1400,6 +1401,11 @@ class MainWindow(QMainWindow):
         #    （用户明确要求「开屏不压帧率」）。延后到开屏结束后再启，见
         #    _start_snap_worker / apply_startup_state / showEvent。
         self._snap_started = False
+        # V3.1 本地控制通道：**默认关闭**，仅当用户显式打开开关才监听。
+        # 函数内 import，避免 P0 CLI 早分发路径无谓加载 QtNetwork / action_api。
+        from cli_control import control
+        if customization.get("cli_control"):
+            control.start(self)
         self._cover_timer = QTimer(self)
         self._cover_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._cover_timer.setInterval(8)
@@ -6734,7 +6740,7 @@ class MainWindow(QMainWindow):
         elif not checked and self._worker is not None:
             self._close_port()
 
-    def _open_port(self, port: str = "") -> None:
+    def _open_port(self, port: str = "", overrides: dict | None = None) -> None:
         """打开串口。**建链是异步的**：这里只发起请求，结果由 worker 的
         ``opened`` / ``open_failed`` 信号回来（见 _on_port_opened / _on_open_failed）。
 
@@ -6742,18 +6748,31 @@ class MainWindow(QMainWindow):
         卡死好几秒（用户 2026-10-14 点名优化）。发起时先把开关拨到"开"、状态栏
         写"正在连接 …"，用户随时可以再按一下取消（走 _close_port）。
         """
+        # V3.1：CLI 动作可以带一组串口参数覆盖当前 UI 选择；缺省 None 时
+        # 下面四行读的还是原控件，现有所有调用点行为一字不变。
+        overrides = dict(overrides or {})
         port = port or self._selected_port()
         if not port:
             self._abort_open("请先选择或输入串口名" if not self._link_is_ble()
                              else "请先点右边的刷新按钮扫描，再选一个蓝牙设备")
             return
         try:
-            baudrate = int(self.cmb_baud.currentText())
-        except ValueError:
+            baudrate = int(overrides.get("baudrate", self.cmb_baud.currentText()))
+        except (TypeError, ValueError):
             baudrate = 115200            # 蓝牙广播模式用不到波特率，别为它拦人
             if not self._link_is_ble():
                 self._abort_open("波特率必须是整数")
                 return
+        try:
+            bytesize = BYTESIZE_CHOICES[
+                str(overrides.get("bytesize", self.cmb_bytesize.currentText()))]
+            parity = PARITY_CHOICES[parity_key(
+                overrides.get("parity", self.cmb_parity.currentData()))]
+            stopbits = STOPBIT_CHOICES[
+                str(overrides.get("stopbits", self.cmb_stopbits.currentText()))]
+        except (KeyError, TypeError, ValueError):
+            self._abort_open("串口参数不合法（数据位/校验位/停止位）")
+            return
 
         if self._link_is_ble():
             # 广播模式：目标是设备地址，只扫描不连接（见 ble_io 的模块说明）。
@@ -6764,9 +6783,9 @@ class MainWindow(QMainWindow):
             worker = SerialWorker(
                 port,
                 baudrate=baudrate,
-                bytesize=BYTESIZE_CHOICES[self.cmb_bytesize.currentText()],
-                parity=PARITY_CHOICES[self.cmb_parity.currentData()],
-                stopbits=STOPBIT_CHOICES[self.cmb_stopbits.currentText()],
+                bytesize=bytesize,
+                parity=parity,
+                stopbits=stopbits,
             )
         worker.received.connect(self._on_received)
         worker.failed.connect(self._on_failed)
@@ -6804,6 +6823,15 @@ class MainWindow(QMainWindow):
         if worker is not self._worker:
             # 建链期间被取消 / 又换了口：这次结果作废（worker 会自己收尾退出）
             return
+        ctl = getattr(self, "_cli_control", None)
+        if ctl is not None:
+            ctl.resolve("port.open", True, {
+                "port": worker.port,
+                "link_mode": ("ble" if isinstance(worker, _ble_worker_cls())
+                              else "serial"),
+                "baudrate": self.cmb_baud.currentText(),
+                "state": "connected",
+            })
         self._port_connected = True
         # 防息屏：串口开成功即置 receiving=True（⛔ 必须在这行之后、BLE 早退之前）。
         self._wake_lock.set_receiving(True)
@@ -6867,6 +6895,10 @@ class MainWindow(QMainWindow):
         if worker is not self._worker:
             return
         port = worker.port
+        ctl = getattr(self, "_cli_control", None)
+        if ctl is not None:
+            ctl.resolve("port.open", False, {
+                "type": "OpenFailed", "message": message, "port": port})
         self._worker = None
         self._port_connected = False
         self._wake_lock.set_receiving(False)   # 打开失败：不算在收，撤销防息屏
@@ -7452,6 +7484,7 @@ class MainWindow(QMainWindow):
                 rx_store.configure(*profile)      # 会话库同一份逐模组口径
             rx_export.session().feed(text)
             rx_store.record_block(text)           # 会话库：同一块原始文本（入队即返）
+            rx_recorder.feed(text)                # V3.1 录制：与会话库同源的原始文本
         except Exception:                     # noqa: BLE001 - 绝不影响接收
             import traceback
             app_log.error("导出采集异常: " + traceback.format_exc(limit=2))
@@ -9261,6 +9294,30 @@ class MainWindow(QMainWindow):
         if not self._send_timer.isActive():
             self._remember_history(raw)
 
+    def _cli_send_bytes(self, payload: bytes, *,
+                        record_history: bool = False) -> bool:
+        """CLI 动作的发送出口：复用 ``_on_send`` 的三项检查，但不碰 UI 文本。
+
+        与用户点「发送」的区别只有两处：payload 已经由 ``action_api`` 转好码、
+        ⛔ 不写发送历史（默认），也不改发送框内容 —— 脚本调用不该污染界面。
+        返回 False 表示被拒（未开串口 / BLE 广播只读 / 空 payload）。
+        """
+        if self._worker is None:
+            app_log.warning("CLI 发送被拒：串口还没打开")
+            return False
+        if isinstance(self._worker, _ble_worker_cls()):
+            app_log.warning("CLI 发送被拒：蓝牙广播只能接收")
+            return False
+        if not payload:
+            return False
+        self._worker.write(payload)
+        self._tx_bytes += len(payload)
+        self._update_counters()
+        app_log.info(f"CLI 发送 {len(payload)}B")
+        if record_history:
+            self._remember_history(payload.decode("utf-8", errors="replace"))
+        return True
+
     def _on_timer_toggled(self, enabled: bool) -> None:
         if not enabled:
             self._send_timer.stop()
@@ -10347,19 +10404,38 @@ class MainWindow(QMainWindow):
             self._set_soc_source(self._settings_soc_source_prev)
             self._set_volt_source(self._settings_volt_source_prev)
             return
-        theme_mode, glass = self._settings_values
+        theme_mode = self._settings_values[0]
         # 「定制功能」由注册表统一管理：面板按 specs() 生成控件，这里统一落盘。
         # 生效不需要额外动作 —— pause_snap_lines 在暂停时现取，时间戳开关只
         # 影响之后的时间戳（已显示的历史不动）。
         custom_changes = self._settings_custom
-        for key, value in custom_changes.items():
+        # 定制项落盘 + 即时生效整体抽到 _apply_custom_changes（V3.1 供 CLI 的
+        # settings.set 复用）；theme_mode 显式传入时行为与搬移前**逐字等价**。
+        self._apply_custom_changes(custom_changes, theme_mode)
+        self._toast("设置已保存", 2500)
+        app_log.info(f"设置已保存（主题={theme_mode}, 定制项 {len(custom_changes)} 个）")
+
+    def _apply_custom_changes(self, changes: dict,
+                              theme_mode: str | None = None) -> None:
+        """落盘并即时生效一组定制配置（V3.1 供 CLI 的 ``settings.set`` 复用）。
+
+        方法体是从 ``_apply_settings_result`` **原样搬移**的 custom_changes 段：
+        唯一的替换是把局部名 ``custom_changes`` 改成形参 ``changes``；主题那一
+        段只在 ``theme_mode`` 显式传入时执行（GUI 面板确定时必传，行为不变；
+        CLI 改单个设置项时不传，避免无谓重刷主题）。
+
+        ``cli_control`` 开关变化在这里 start/stop 控制通道 —— 用户必须在 GUI
+        里手动拨一次，CLI 侧白名单不允许自己改这个键。
+        """
+        for key, value in changes.items():
             customization.set(key, value)
             # 同一时刻打上"用户选过"的标记：以后改默认值时不会再把他选的值迁走
             customization.mark_chosen(key)
-        if custom_changes:
+        if changes:
             app_log.info("定制配置更新: "
-                         + ", ".join(f"{k}={v}" for k, v in custom_changes.items()))
+                         + ", ".join(f"{k}={v}" for k, v in changes.items()))
         self._theme_mode = theme_mode
+        _glass = self._settings_values[1]
         self._hidden_buttons = set(self._settings_hidden)
         self._apply_button_visibility()
         self._settings.setValue("theme_mode", theme_mode)
@@ -10367,43 +10443,44 @@ class MainWindow(QMainWindow):
         # 数字框自己负责落盘（见 _save_settings）。
         # glass_chosen 是"用户在面板里亲手选过一次"的标记：只要它在了，
         # 以后启动就再也不会拿旧默认值去覆盖他的选择（见 _restore_settings）。
-        self._settings.setValue("glass", glass)
+        self._settings.setValue("glass", _glass)
         self._settings.setValue("glass_chosen", True)
         self._settings.setValue("hidden_buttons", sorted(self._hidden_buttons))
-        self._apply_glass(glass)
-        if "material" in custom_changes:
+        self._apply_glass(_glass)
+        if "material" in changes:
             # 材质在拖动/选择时已实时预览过，这里按**落盘后的值**再走一次正式入口
             self._apply_material(customization.get("material"))
         # 主题切换走**过渡**入口（自绘面颜色渐变，见 _animate_theme）；
         # _apply_theme 本身仍是同步的，直接调它不经过渡（自测要的就是这个）。
-        if theme_mode == "system":
-            self._animate_theme(detect_system_scheme())
-        else:
-            self._animate_theme(theme_mode)
-        if any(k.startswith("clock_") for k in custom_changes):
+        if theme_mode is not None:
+            if theme_mode == "system":
+                self._animate_theme(detect_system_scheme())
+            else:
+                self._animate_theme(theme_mode)
+        if any(k.startswith("clock_") for k in changes):
             self._tick_clock()          # 时钟开关立即生效，不等下一秒的定时器
-        if "rx_font_size" in custom_changes:
+        if "rx_font_size" in changes:
             # 字号在拖动时已实时预览过，这里按**落盘后的值**再应用一次
             # （面板传的是显示值，落盘的是半磅存储值，换算口径统一走 display_value）
             self._apply_rx_font_size(customization.display_value("rx_font_size"))
-        if any(k.startswith(("volt_limit", "temp_limit")) for k in custom_changes) \
-                or "highlight_errors" in custom_changes:
+        if any(k.startswith(("volt_limit", "temp_limit")) for k in changes) \
+                or "highlight_errors" in changes:
             # 电压/温度范围变了、或「高亮异常数据」开关拨过：高亮器重读配置
             # 并重刷整篇着色
             self._rx_highlighter.refresh()
-        if ("startup_maximized" in custom_changes
-                or "maximize_keep_taskbar" in custom_changes):
+        if ("startup_maximized" in changes
+                or "maximize_keep_taskbar" in changes):
             # 两个开关共用 _apply_startup_maximized 这一个重摆入口（⛔ 别写两套）：
             # 落盘后按新值当场摆一次 —— 若当前已铺满且实现方式与新的 keep 值不符，
             # 原地换模式，用户点确定即看到任务栏出现/消失。bool 开关不走实时预览
             # 回调，落盘后走这里就够（不用重启）。
             self._apply_startup_maximized()
-        if "soc_show" in custom_changes:
+        if "soc_show" in changes:
             # 只是收/放底栏那四枚标签（估算不停，见 _apply_soc_visible）
             self._apply_soc_visible()
             app_log.info("SOC 显示已" +
                          ("打开" if bool(customization.get("soc_show")) else "关闭"))
-        if "soc_ekf4" in custom_changes:
+        if "soc_ekf4" in changes:
             # 换 SOC 算法 = 积分/滤波状态全部作废重来（⛔ 不能把上一套算法的
             # 中间状态带过去，否则 SOC 会带着旧积分跳一下）
             self._init_soc()
@@ -10411,35 +10488,39 @@ class MainWindow(QMainWindow):
             app_log.info("SOC 算法已切换为 " +
                          ("四状态EKF算法" if bool(customization.get("soc_ekf4"))
                           else "固定增益融合"))
-        if "soc_source" in custom_changes:
+        if "soc_source" in changes:
             # 只换「读哪个数」：估算 / 积分 / 零漂一行没动（见 _refresh_soc_now）
             self._set_soc_source(customization.get("soc_source"))
             app_log.info("SOC 数据来源已切换为 " +
                          ("主控" if self._soc_source == "read" else "本地"))
-        if "volt_source" in custom_changes:
+        if "volt_source" in changes:
             self._set_volt_source(customization.get("volt_source"))
             app_log.info("总电压来源已切换为 " +
                          ("主控" if self._volt_source == "read" else "本地"))
-        if "keep_awake_on_rx" in custom_changes:
+        if "keep_awake_on_rx" in changes:
             # 防息屏开关：立即 configure（当前是否在收由 WakeLock 自己记得）
             self._wake_lock.configure(bool(customization.get("keep_awake_on_rx")))
             app_log.info("读串口保持唤醒已" +
                          ("打开" if self._wake_lock.enabled else "关闭"))
-        if any(k in custom_changes for k in ("module_count", "cells_per_module",
-                                             "temps_per_module", "broken_wire_mv",
-                                             "volt_rows", "temp_rows")):
+        if any(k in changes for k in ("module_count", "cells_per_module",
+                                      "temps_per_module", "broken_wire_mv",
+                                      "volt_rows", "temp_rows")):
             # 决策-3：排版配置改完，**已显示的旧文本**也要按新网格重排（滚动位置、
             # 光标/选中区、暂停态都保留，见 _relayout_rx_document）
             # broken_wire_mv：断线 X 也是排版产物 —— 改了阈值要把画面里旧的 X
             # 按新值重算（align_indexes 会先把旧标记还原成列间隔再重排）。
             # volt_rows/temp_rows：没选车时这两个「电压/温度数据行数」也存在全局键
             # （选车时存逐车档案、走 _schedule_vehicle_relayout），改了必须让已显示
-            # 的文本按新行数重排，否则用户看到"改了没生效"。custom_changes 里只在
+            # 的文本按新行数重排，否则用户看到"改了没生效"。changes 里只在
             # 没选车时才含这两个键，加进门控不会造成选车时重复重排。
             if self._relayout_rx_document():
                 app_log.info("接收区已按新排版配置重排")
-        self._toast("设置已保存", 2500)
-        app_log.info(f"设置已保存（主题={theme_mode}, 定制项 {len(custom_changes)} 个）")
+        if "cli_control" in changes:
+            from cli_control import control
+            if bool(customization.get("cli_control")):
+                control.start(self)
+            else:
+                control.stop()
 
     # ------------------------------------------------------------ 按钮显隐
 
@@ -11323,6 +11404,11 @@ class MainWindow(QMainWindow):
         #     进程无任何输出地退出（selftest 退出码 127 的真根因）。
         #     淡出期间覆盖层已撤、不需要新快照，提前停无副作用。
         self._stop_snap_worker()
+        # V3.1：控制通道与录制在**第一次** close 就收口（两者都是幂等的）：
+        # 拖到淡出后的 _finish_close 就来不及了（理由同 _save_settings_once）。
+        from cli_control import control
+        control.stop()
+        rx_recorder.stop()
         if not self._closing and animations_enabled() and self.isVisible():
             event.ignore()
             self._closing = True
