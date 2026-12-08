@@ -9231,6 +9231,30 @@ def check_cli_envelope() -> None:
         raise AssertionError("allow_nan=False 未生效")
 
 
+def check_cli_stdin_optional() -> None:
+    """stdin 缺失不阻断：CLI 不读 stdin，stdout 可用就必须返回就绪。"""
+    import cli_io
+
+    class _Sink:
+        def __init__(self) -> None:
+            self.reconfigured: list[dict] = []
+
+        def reconfigure(self, **kwargs) -> None:
+            self.reconfigured.append(kwargs)
+
+    sink = _Sink()
+    real_stdin, real_stdout = sys.stdin, sys.stdout
+    try:
+        sys.stdin = None
+        sys.stdout = sink
+        assert cli_io.prepare_stdio() == ""
+    finally:
+        sys.stdin, sys.stdout = real_stdin, real_stdout
+    # 不是恒真：stdout 分支必须真的跑到，且按契约写入 UTF-8 + LF 设置。
+    assert sink.reconfigured == [{"encoding": "utf-8", "newline": "\n"}], \
+        sink.reconfigured
+
+
 def check_cli_cap_equivalence() -> None:
     """语义命令与 cap.call 必须与 capability_api.call() 逐字一致。"""
     import capability_api as _cap
@@ -9452,6 +9476,7 @@ CHECKS = [
     ("CLI 参数转型", check_cli_coerce),
     ("CLI @file 文件守卫", check_cli_at_file),
     ("CLI envelope 契约", check_cli_envelope),
+    ("CLI stdin 缺失不阻断", check_cli_stdin_optional),
     ("CLI 语义命令与能力一致", check_cli_cap_equivalence),
     ("CLI 错误类型透传", check_cli_error_types),
     ("CLI 只读契约", check_cli_readonly_contract),

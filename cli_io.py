@@ -6,12 +6,18 @@ r"""只读 CLI 的 stdio 与参数辅助（P0）。
 本模块只做「管道 / 参数 / 文件」这类机械工作，**不含任何业务判断**：
 业务一律由 ``capability_api.call()`` 完成，CLI 层不另写一份实现。
 
-``prepare_stdio()`` 与 ``mcp_stdio._prepare_stdio()`` 逐行同步
--------------------------------------------------------------
+``prepare_stdio()`` 源自 ``mcp_stdio._prepare_stdio()``，但 stdin 策略已分叉
+-----------------------------------------------------------------------------
 ⛔⛔ 为什么要复制而不是 import：``mcp_stdio`` 是**已发布**的 MCP 契约
 （``--mcp-serve`` 的握手与工具表被验签脚本钉死），P0 明确不改它本体。
 两条入口共用同一套 fd1 方案，但各自持有副本；将来若要统一，必须同时
 跑 MCP 握手回归 + CLI 冒烟，不能只改一处。
+
+⛔ **唯一的刻意差异**：MCP 服务要读 stdin（JSON-RPC 请求），所以那边
+``sys.stdin is None`` 必须硬失败；CLI 的 P0 全部只读命令**都不读 stdin**，
+PowerShell / CI / 定时任务常只重定向输出而不给 stdin —— 若照搬那道 gate，
+会把 stdout 完全可用的场景误判成「stdout 不可用」并返回退出码 3。
+因此这里 stdin 缺失直接跳过、不阻断；改回去前先跑真 exe 的 C1/C3 场景。
 
 ``UsageError`` 放在本模块而不是 ``cli.py``：``cli`` 依赖 ``cli_io``，
 反向 import 会成环（``selftest.check_layer_isolation`` 会抓到）。
@@ -35,14 +41,19 @@ class UsageError(ValueError):
 def prepare_stdio() -> str:
     """把 stdin/stdout 调成 CLI 要的样子；返回错误说明（空串 = 就绪）。
 
-    ⛔⛔ 以下逻辑与 ``mcp_stdio._prepare_stdio()``（:53-83）逐行同步，
-    P0 不改 mcp_stdio 本体。三件事都是真机坑，少一件管道侧就解析失败：
+    与 ``mcp_stdio._prepare_stdio()``（:53-83）的 stdout 三件事同源，
+    都是真机坑，少一件管道侧就解析失败：
       ① windowed exe（``console=False``）在**没有控制台也没有管道**时
          ``sys.stdout is None``，任何写操作都会炸 —— 必须先判空；
       ② Python 文本模式在 Windows 上会把 ``\n`` 翻译成 ``\r\n``，
          严格消费者会因行尾多一个 ``\r`` 解析失败 → ``newline="\n"``；
       ③ 协议规定 UTF-8，但中文 Windows 默认代码页是 GBK/936，
          工具描述里有中文 → 不显式指定就会 UnicodeEncodeError。
+
+    ⛔ **stdin 与 mcp_stdio 刻意不同**：MCP 读 stdin，那边必须判空硬失败；
+    CLI 的 P0 全部只读命令都不读 stdin，``sys.stdin is None`` 直接跳过，
+    否则 PowerShell / CI 只重定向输出不给 stdin 时会被误判退出码 3。
+    两边不再逐行同步 —— 改这里不要顺手改 mcp_stdio（或反过来）。
 
     实测结论（已用真实 exe 验证）：管道/重定向下 fd1 有效，本函数就绪；
     真正交互控制台（无重定向、sys.stdout is None、fd1 OSError(9)）救不回来，
@@ -61,12 +72,12 @@ def prepare_stdio() -> str:
     except (AttributeError, ValueError, OSError):
         pass                     # 已经不是 TextIOWrapper 了，后面按原样写
 
-    if sys.stdin is None:
-        return "stdin 不可用（没有控制台也没有管道）"
-    try:
-        sys.stdin.reconfigure(encoding="utf-8")           # type: ignore[attr-defined]
-    except (AttributeError, ValueError, OSError):
-        pass
+    # ⛔ stdin 缺失不阻断：CLI 不读 stdin（与 mcp_stdio 的刻意差异）。
+    if sys.stdin is not None:
+        try:
+            sys.stdin.reconfigure(encoding="utf-8")       # type: ignore[attr-defined]
+        except (AttributeError, ValueError, OSError):
+            pass
     return ""
 
 
