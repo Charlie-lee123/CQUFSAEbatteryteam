@@ -113,6 +113,14 @@ def resolve_out_path(path: str) -> str:
     return _check_path(path)
 
 
+def check_exclusive(pairs: dict, *names: str) -> None:
+    """互斥参数守卫（``--data`` / ``--hex`` 之类）：多给一个即 UsageError(2)。"""
+    present = [name for name in names if name in pairs and pairs[name] not in (None, "")]
+    if len(present) > 1:
+        shown = " 与 ".join("--" + name for name in present)
+        raise UsageError(f"参数互斥：{shown} 只能给一个")
+
+
 # ---------------------------------------------------------------- @file
 def _read_at_file(path: str) -> object:
     """读 ``@file``：UTF-8、≤1 MiB、合法 JSON，返回任意顶层类型。"""

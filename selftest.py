@@ -8871,6 +8871,9 @@ def check_layer_isolation() -> None:
         # cli_io 是纯 stdio/参数工具（零内部依赖）；cli 是命令层，依赖
         # capability_api / mcp_bridge / soc_est / version / cli_io → L2。
         "cli_io": 0, "cli": 2,
+        # V3.1：cli_link 只用 stdlib（L0）；action_api 依赖 capability_api(L1)
+        # / cli_io(L0) / cli_link(L0) → L2。GUI 侧 cli_control 另由那边登记。
+        "cli_link": 0, "action_api": 2,
         # L2
         "rx_store": 2, "ui_brand": 2, "ui_highlight": 2, "ui_surface": 2,
         "updater": 2, "vehicle_share": 2,
@@ -9141,7 +9144,7 @@ def check_cli_parser() -> None:
     opts, rest = _cli._split_global(
         ["--pretty", "--format", "text", "version", "--verbose"])
     assert opts == {"pretty": True, "format": "text", "verbose": True,
-                    "version": False, "help": False}, opts
+                    "version": False, "help": False, "yes": False}, opts
     assert rest == ["version"], rest
 
 
@@ -9220,8 +9223,9 @@ def check_cli_envelope() -> None:
     parsed = json.loads(raw)
     assert set(parsed) == {"schema", "ok", "cmd", "data", "error",
                            "warnings", "meta"}, parsed
-    assert parsed["schema"] == "serialassistant.cli/1"
-    assert set(parsed["meta"]) == {"version", "elapsed_ms", "p1_degraded"}
+    assert parsed["schema"] == "serialassistant.cli/2"
+    assert set(parsed["meta"]) == {"version", "elapsed_ms", "p1_degraded",
+                                   "channel", "audit_id"}
     bad_sink = _io.StringIO()
     try:
         _cli._emit_envelope(bad_sink, {"x": float("nan")})
@@ -9427,6 +9431,429 @@ def check_cli_mcp_config_text() -> None:
     assert "SerialAssistant 3.0" in text_sink.getvalue(), text_sink.getvalue()
 
 
+# --------------------------------------------------------------- ACT（V3.1 动作层）
+#
+# 全部 in-process / fake：不开真串口、不真录制到用户目录、不起第二个 QSettings
+# 写入进程。GUI 端方法用最小窗口替身；控制通道用 stdlib socket 假服务。
+class _ActFakeWindow:
+    """只暴露 action_api 会碰的字段/方法；状态迁移照抄真实MainWindow。"""
+
+    def __init__(self, worker=None, connected=False, port="COM3",
+                 mode="serial") -> None:
+        self._worker = worker
+        self._port_connected = connected
+        self._port = port
+        self.link_mode = mode
+        self.opened: list[tuple] = []
+        self.closed = 0
+        self.sent: list[bytes] = []
+
+    def _selected_port(self) -> str:
+        return self._port
+
+    def _open_port(self, port: str, overrides=None) -> None:
+        self.opened.append((port, overrides))
+        self._worker = object()
+        self._port_connected = False
+
+    def _close_port(self) -> None:
+        self.closed += 1
+        self._worker = None
+        self._port_connected = False
+
+    def _cli_send_bytes(self, payload: bytes, *, record_history: bool = False) -> None:
+        self.sent.append(payload)
+
+
+def _act_ctx(window=None, **extra):
+    # 默认给一个空窗口对象：让 call() 走 window 分支执行 handler（fake 注入的
+    # specs/getter/select_vehicle 等都已就位），不误落到 client 分支报 NO_GUI。
+    ctx = {"yes": True, "audit_id": "a" * 12,
+           "window": object() if window is None else window,
+           "client": None, "ports": [("COM3", "串口3"), ("COM5", "串口5")]}
+    ctx.update(extra)
+    return ctx
+
+
+def _one_shot_ctl_server(mode: str, expected_token: str = "a" * 48):
+    """假 GUI 控制通道：ok / silent / oversize / token_check 四种行为。"""
+    import socket
+    import threading
+
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", 0))
+    server.listen(4)
+    server.settimeout(3.0)
+    port = server.getsockname()[1]
+
+    def serve() -> None:
+        for _ in range(6):
+            try:
+                conn, _addr = server.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(2.0)
+                buf = b""
+                while b"\n" not in buf and len(buf) < (1 << 20):
+                    try:
+                        chunk = conn.recv(65536)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    buf += chunk
+                if mode == "silent":
+                    # 保持连接不开口，让客户端真的走到响应超时（不是"连接被关"）
+                    time.sleep(0.6)
+                    continue
+                if mode == "oversize":
+                    try:
+                        conn.sendall(b"x" * ((1 << 20) + 2))
+                    except OSError:
+                        pass
+                    continue
+                try:
+                    request = json.loads(buf.split(b"\n")[0].decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                if mode == "token_check" and request.get("token") != expected_token:
+                    continue                       # 不给 oracle：直接断，不回包
+                reply = {"v": 1, "id": request.get("id"), "ok": True,
+                         "data": {"echo": request.get("action")}, "error": None,
+                         "meta": {"elapsed_ms": 1, "channel": "gui"}}
+                try:
+                    conn.sendall((json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8"))
+                except OSError:
+                    pass
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    return server, port, thread
+
+
+def check_act_registry_contract() -> None:
+    """动作注册表：8 项全 mutating=True，与只读能力 name 交集为空。"""
+    import action_api
+    import capability_api
+
+    actions = action_api.list_actions()
+    assert len(actions) == 8, len(actions)
+    assert all(item["mutating"] is True for item in actions)
+    assert all(item["channel"] == "gui" for item in actions)
+    assert "port.list" not in {item["name"] for item in actions}
+    cap_names = {item["name"] for item in capability_api.list_tools()}
+    act_names = {item["name"] for item in actions}
+    assert not cap_names & act_names, cap_names & act_names
+
+
+def check_act_yes_gate() -> None:
+    """--yes 门面层二次检查：缺 yes 时 handler 一次都不能被调用。"""
+    import action_api
+
+    spec = action_api._ACTIONS["port.open"]
+    real_handler = spec["handler"]
+    calls: list[int] = []
+
+    def _counting(params, ctx):
+        calls.append(1)
+        return {"ok": True, "data": {}, "error": None}
+
+    spec["handler"] = _counting
+    try:
+        result = action_api.call(
+            "port.open", {"port": "COM3"},
+            ctx={"yes": False, "window": object(), "audit_id": "a" * 12})
+        assert result["error"]["reason"] == "NO_CONFIRM", result
+        assert not calls, calls
+        result = action_api.call(
+            "port.open", {"port": "COM3"},
+            ctx={"yes": True, "window": object(), "audit_id": "a" * 12})
+        assert result["ok"] and len(calls) == 1, (result, calls)
+    finally:
+        spec["handler"] = real_handler
+
+
+def check_act_settings_whitelist() -> None:
+    """settings.set 白名单：未注册 / 越界 int / 非法 choice / cli_control 全拒。"""
+    import action_api
+
+    specs = [
+        {"key": "soc_show", "kind": "bool", "default": False},
+        {"key": "replay_days", "kind": "int", "default": 7,
+         "minimum": 1, "maximum": 30},
+        {"key": "link_mode", "kind": "choice", "default": "serial",
+         "options": (("串口", "serial"), ("蓝牙", "ble"))},
+        {"key": "cli_control", "kind": "bool", "default": False},
+    ]
+    written: list[tuple] = []
+    ctx = _act_ctx(specs=specs, getter=lambda key: "old",
+                   setter=lambda key, value: written.append((key, value)),
+                   mark_chosen=lambda key: None)
+
+    for key, value, reason in (
+        ("nope", "1", "UNKNOWN_SETTING"),
+        ("replay_days", "99", "OUT_OF_RANGE"),
+        ("link_mode", "zzz", "INVALID_VALUE"),
+        ("cli_control", "true", "UNKNOWN_SETTING"),
+    ):
+        result = action_api.call("settings.set", {"key": key, "value": value}, ctx=ctx)
+        assert result["error"]["reason"] == reason, (key, result)
+    assert not written, written
+    result = action_api.call(
+        "settings.set", {"key": "soc_show", "value": "true"}, ctx=ctx)
+    assert result["ok"] and result["data"]["new"] is True, result
+    assert written == [("soc_show", True)], written
+
+
+def check_act_vehicle_select() -> None:
+    """vehicle.select：精确匹配已有车号，未命中 Refused。"""
+    import action_api
+
+    chosen: list[str] = []
+    ctx = _act_ctx(vehicle_names=["A08-2026", "E74-2026"],
+                   current_vehicle=lambda: "A08-2026",
+                   select_vehicle=chosen.append)
+    miss = action_api.call("vehicle.select", {"name": "NOPE"}, ctx=ctx)
+    assert miss["error"]["reason"] == "UNKNOWN_VEHICLE", miss
+    assert not chosen, chosen
+    hit = action_api.call("vehicle.select", {"name": "E74-2026"}, ctx=ctx)
+    assert hit["ok"] and hit["data"] == {"vehicle": "E74-2026",
+                                         "previous": "A08-2026"}, hit
+    assert chosen == ["E74-2026"], chosen
+
+
+def check_act_port_arbitration() -> None:
+    """决策表 8 行：空闲/建链中/同口/异口/关/无口/BLE 只读/未开通道。"""
+    import action_api
+
+    # ① 空闲 → 接受建链
+    idle = _ActFakeWindow()
+    result = action_api.call("port.open", {"port": "COM3"}, ctx=_act_ctx(idle))
+    assert result["ok"] and result["data"]["state"] == "connecting", result
+    assert idle.opened == [("COM3", {})], idle.opened
+
+    # ② 建链中 → 拒绝，不取消在途
+    connecting = _ActFakeWindow(worker=object(), connected=False, port="COM3")
+    result = action_api.call("port.open", {"port": "COM3"}, ctx=_act_ctx(connecting))
+    assert result["error"]["reason"] == "OPEN_IN_PROGRESS", result
+    assert not connecting.opened, connecting.opened
+
+    # ③ 已连接同口 → 幂等成功
+    same = _ActFakeWindow(worker=object(), connected=True, port="COM3")
+    result = action_api.call("port.open", {"port": "COM3"}, ctx=_act_ctx(same))
+    assert result["ok"] and result["data"]["state"] == "already_connected", result
+    assert not same.opened, same.opened
+
+    # ④ 已连接异口 → 拒绝，状态不变
+    other = _ActFakeWindow(worker=object(), connected=True, port="COM3")
+    result = action_api.call("port.open", {"port": "COM5"}, ctx=_act_ctx(other))
+    assert result["error"]["reason"] == "PORT_BUSY", result
+    assert result["data"]["current_port"] == "COM3", result
+    assert not other.opened, other.opened
+
+    # ⑤ 已连接 → 正常关
+    closing = _ActFakeWindow(worker=object(), connected=True, port="COM3")
+    result = action_api.call("port.close", {"port": "COM3"}, ctx=_act_ctx(closing))
+    assert result["ok"] and result["data"]["closed"] is True, result
+    assert closing.closed == 1, closing.closed
+
+    # ⑥ 空闲 close / send → NO_PORT
+    idle2 = _ActFakeWindow()
+    result = action_api.call("port.close", {}, ctx=_act_ctx(idle2))
+    assert result["error"]["reason"] == "NO_PORT", result
+    result = action_api.call("port.send", {"data": "AT"}, ctx=_act_ctx(idle2))
+    assert result["error"]["reason"] == "NO_PORT", result
+
+    # ⑦ BLE 广播模式发送 → BLE_READONLY
+    ble = _ActFakeWindow(worker=object(), connected=True, port="COM3", mode="蓝牙广播")
+    result = action_api.call("port.send", {"data": "AT"}, ctx=_act_ctx(ble))
+    assert result["error"]["reason"] == "BLE_READONLY", result
+    assert not ble.sent, ble.sent
+
+    # ⑧ 控制通道未开启（无 client 也无 window）→ NO_GUI
+    result = action_api.call("port.open", {"port": "COM3"},
+                             ctx={"yes": True, "audit_id": "a" * 12})
+    assert result["error"]["reason"] == "NO_GUI", result
+
+
+def check_act_port_send() -> None:
+    """port.send：--data/--hex 互斥、4096B 上限、非法 HEX 与正常发送。"""
+    import action_api
+
+    window = _ActFakeWindow(worker=object(), connected=True, port="COM3")
+    ctx = _act_ctx(window)
+    both = action_api.call(
+        "port.send", {"data": "AT", "hex": "4144"}, ctx=ctx)
+    assert both["error"]["type"] == "UsageError", both
+    oversize = action_api.call(
+        "port.send", {"data": "x" * 4097}, ctx=ctx)
+    assert oversize["error"]["reason"] == "PAYLOAD_TOO_LARGE", oversize
+    bad_hex = action_api.call("port.send", {"hex": "zz"}, ctx=ctx)
+    assert bad_hex["error"]["type"] == "UsageError", bad_hex
+    good = action_api.call("port.send", {"data": "AT"}, ctx=ctx)
+    assert good["ok"] and good["data"]["bytes"] == 2, good
+    assert window.sent == [b"AT"], window.sent
+    hexed = action_api.call("port.send", {"hex": "41 44"}, ctx=ctx)
+    assert hexed["ok"] and hexed["data"]["hex"] == "4144", hexed
+
+
+def check_act_recorder() -> None:
+    """录制状态机：3 帧落盘行数/字节数正确；重复 start 与 .. 路径被拒。"""
+    import tempfile as _tf
+    import action_api
+
+    with _tf.TemporaryDirectory() as td:
+        path = str(Path(td) / "recording.txt")
+        recorder = action_api.Recorder()
+        started = recorder.start(path)
+        assert started["ok"] and len(started["data"]["recording_id"]) == 12, started
+        rid = started["data"]["recording_id"]
+        total = 0
+        for frame in ("A", "B", "C"):
+            total += recorder.feed(frame + "\n")
+        assert total == 6, total                     # 每帧 "X\n" = 2 字节
+        stopped = recorder.stop(rid)
+        assert stopped["ok"] and stopped["data"]["frames"] == 3, stopped
+        assert stopped["data"]["bytes"] == total, stopped
+        assert len(Path(path).read_text(encoding="utf-8").splitlines()) == 3
+
+        again = recorder.start(str(Path(td) / "other.txt"))
+        assert again["ok"], again
+        dup = recorder.start(str(Path(td) / "third.txt"))
+        assert dup["error"]["reason"] == "ALREADY_RECORDING", dup
+        recorder.stop()
+
+        bad = action_api.call("record.start", {"path": "a/../b"},
+                              ctx=_act_ctx(recorder=recorder))
+        assert bad["error"]["type"] == "Refused", bad
+        assert bad["error"]["reason"] == "INVALID_PATH", bad
+
+
+def check_act_link_protocol() -> None:
+    """cli_link：正常回包 / token 错拒 / 超时 / 1 MiB 行上限。"""
+    import cli_link
+
+    token = {"v": 1, "name": "sa-ctl-test", "port": 0, "token": "a" * 48,
+             "pid": os.getpid(), "created": 0, "version": "3.1"}
+
+    server, port, _thread = _one_shot_ctl_server("ok")
+    try:
+        token["port"] = port
+        result = cli_link.ControlClient(token).send(
+            "port.send", {"data": "AT"}, audit_id="a" * 12, yes=True, timeout=2.0)
+        assert result["ok"] and result["data"]["echo"] == "port.send", result
+    finally:
+        server.close()
+
+    server, port, _thread = _one_shot_ctl_server("token_check")
+    try:
+        token["port"] = port
+        bad_token = dict(token, token="b" * 48)
+        try:
+            cli_link.ControlClient(bad_token).send(
+                "port.send", {"data": "AT"}, timeout=2.0)
+        except cli_link.LinkError:
+            pass
+        else:
+            raise AssertionError("token 不匹配时未被拒绝")
+    finally:
+        server.close()
+
+    server, port, _thread = _one_shot_ctl_server("silent")
+    try:
+        token["port"] = port
+        try:
+            cli_link.ControlClient(token).send(
+                "port.send", {"data": "AT"}, timeout=0.2)
+        except cli_link.LinkTimeout:
+            pass
+        else:
+            raise AssertionError("无回包时未超时")
+    finally:
+        server.close()
+
+    server, port, _thread = _one_shot_ctl_server("oversize")
+    try:
+        token["port"] = port
+        try:
+            cli_link.ControlClient(token).send(
+                "port.send", {"data": "AT"}, timeout=2.0)
+        except cli_link.LinkError as exc:
+            assert exc.reason == "OVERSIZE", exc.reason
+        else:
+            raise AssertionError("超过 1 MiB 的行未被拒绝")
+    finally:
+        server.close()
+
+
+def check_act_envelope_and_audit() -> None:
+    """envelope cli/2 字段齐全；audit_id 12 hex；审计行格式固定。"""
+    import io as _io
+    import cli as _cli
+
+    sink = _io.StringIO()
+    _cli._emit_envelope(sink, _cli._envelope("act.port.open"))
+    parsed = json.loads(sink.getvalue())
+    assert parsed["schema"] == "serialassistant.cli/2", parsed
+    assert set(parsed) == {"schema", "ok", "cmd", "data", "error",
+                           "warnings", "meta"}, parsed
+    assert set(parsed["meta"]) == {"version", "elapsed_ms", "p1_degraded",
+                                   "channel", "audit_id"}, parsed
+    line = _cli._audit_line("port.open", "a1b2c3d4e5f6", True, 1234)
+    assert line == ("action=port.open audit_id=a1b2c3d4e5f6 channel=gui "
+                    "ok=true elapsed_ms=1234"), line
+    assert re.fullmatch(r"action=[a-z.]+ audit_id=[0-9a-f]{12} "
+                        r"channel=gui ok=(?:true|false) elapsed_ms=\d+", line)
+
+
+def check_act_yes_gate_cli() -> None:
+    """--cli act 缺 --yes → exit 5 且 stdout 仍有 envelope。"""
+    code, env = _cli_dispatch(["act", "port", "open", "--port", "COM3"])
+    assert code == 5, (code, env)
+    assert env["ok"] is False and env["error"]["type"] == "Refused"
+    assert env["error"]["reason"] == "NO_CONFIRM", env
+    assert env["meta"]["channel"] == "gui" and env["meta"]["audit_id"] is None
+
+
+def check_act_no_gui_never_touches_hardware() -> None:
+    """带 --yes 但无 GUI → exit 5 Refused；CLI 进程绝不自己开串口。"""
+    import serial_io
+
+    original = serial_io.SerialWorker
+    opened: list = []
+
+    class _NoopWorker:
+        def __init__(self, *args, **kwargs):
+            opened.append(args)
+
+    serial_io.SerialWorker = _NoopWorker       # 真被碰了就会记下来
+    try:
+        code, env = _cli_dispatch(
+            ["act", "port", "open", "--port", "COM3", "--yes"])
+        assert code == 5, (code, env)
+        assert env["error"]["type"] == "Refused"
+        assert env["error"]["reason"] in ("NO_GUI", "CONTROL_DISABLED"), env
+        assert re.fullmatch(r"[0-9a-f]{12}", env["meta"]["audit_id"] or "")
+        assert not opened, opened
+    finally:
+        serial_io.SerialWorker = original
+
+
+def check_act_p0_regression() -> None:
+    """P0 回归：cap list 仍 32 项只读，且与动作名零交集。"""
+    import action_api
+
+    code, env = _cli_dispatch(["cap", "list"])
+    assert code == 0 and len(env["data"]) == 32, (code, len(env["data"]))
+    assert all(item["mutating"] is False for item in env["data"])
+    act_names = {item["name"] for item in action_api.list_actions()}
+    assert not act_names & {item["name"] for item in env["data"]}
+    code, env = _cli_dispatch(["version"])
+    assert code == 0 and env["schema"] == "serialassistant.cli/2"
+
+
 CHECKS = [
     ("v2.11 四功能（电压来源/工况/防息屏/标记）", check_v211_features),
     ("HEX 编解码", check_hex_codec),
@@ -9483,6 +9910,19 @@ CHECKS = [
     ("CLI 零 GUI 模块隔离", check_cli_no_gui_modules),
     ("CLI status/doctor 组合", check_cli_status_doctor),
     ("CLI mcp-config 与 text", check_cli_mcp_config_text),
+    # ---- V3.1 动作层新增 12 条（全部 fake，不真开串口/不写用户配置）----
+    ("ACT 注册表只读互斥契约", check_act_registry_contract),
+    ("ACT yes 双重门控", check_act_yes_gate),
+    ("ACT settings.set 白名单", check_act_settings_whitelist),
+    ("ACT vehicle.select 校验", check_act_vehicle_select),
+    ("ACT port.open 仲裁决策表", check_act_port_arbitration),
+    ("ACT port.send 校验", check_act_port_send),
+    ("ACT 录制状态机", check_act_recorder),
+    ("ACT cli_link 协议", check_act_link_protocol),
+    ("ACT cli/2 envelope 与审计", check_act_envelope_and_audit),
+    ("ACT CLI 缺 --yes 门控", check_act_yes_gate_cli),
+    ("ACT 无 GUI 不碰硬件", check_act_no_gui_never_touches_hardware),
+    ("ACT P0 回归", check_act_p0_regression),
 ]
 
 
@@ -9736,8 +10176,10 @@ _CHANGED_MAP = {
     "mcp_bridge.py": ("MCP", "CLI"),
     "capability_api.py": ("MCP", "CLI"),
     "mcp_stdio.py": ("MCP",),
-    "cli.py": ("CLI",),
-    "cli_io.py": ("CLI",),
+    "cli.py": ("CLI", "ACT"),
+    "cli_io.py": ("CLI", "ACT"),
+    "cli_link.py": ("ACT",),
+    "action_api.py": ("ACT",),
     "marks_model.py": ("v2.11 四功能", "定位最近异常"),
     "wake_lock.py": ("v2.11 四功能",),
     "soc_est.py": ("v2.11 四功能",),

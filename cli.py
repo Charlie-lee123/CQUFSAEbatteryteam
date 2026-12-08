@@ -16,34 +16,46 @@ r"""SerialAssistant 产品级**只读** CLI（P0）。
    ``mcp_bridge`` / ``version``），实测不拉入 ``PySide6.QtWidgets``。
 3. **stdout 是数据通道**：恰好一个 JSON envelope、单行、UTF-8、LF 结尾；
    stderr 默认空，只有 bootstrap 失败 / ``--verbose`` / 内部异常才写诊断。
-4. **P0 全只读**：``cap list`` 的每一项 ``mutating is False``，由 selftest 钉死。
-   任何写动作（选车、发串口、装驱动）都不在本首版范围内。
+4. **只读与动作严格分家**：``cap list`` 全 ``mutating=False``；
+   ``act list`` 全 ``mutating=True``，两组 name 交集为空，由 selftest 钉死。
+
+V3.1 起新增动作命令（``--cli act ... --yes`` / ``--cli port list``）：CLI 进程
+**不碰硬件、不写 QSettings**，只经 ``cli_link`` 把请求发给正在运行的 GUI；
+``--yes`` 是硬门控（也可用 ``SERIALASSISTANT_CLI_YES=1`` 显式提供），
+审计行只在 ``--verbose`` 时写 stderr，默认 stderr 仍为空。
 
 退出码：0 成功 / 1 能力业务失败 / 2 用法参数错误 / 3 stdout 不可用 /
-4 依赖初始化失败（由 main.py 早分发块负责） / 99 内部异常。
+4 依赖初始化失败（由 main.py 早分发块负责） / 5 动作被拒 / 6 控制通道超时 /
+99 内部异常。
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import secrets
 import sys
 import time
 import traceback
 
+import action_api
 import capability_api
 import cli_io
+import cli_link
 import mcp_bridge
 import soc_est
 import version
 from cli_io import UsageError
 
-SCHEMA = "serialassistant.cli/1"
+SCHEMA = "serialassistant.cli/2"
 
 EXIT_OK = 0
 EXIT_CAP = 1
 EXIT_USAGE = 2
 EXIT_STDIO = 3
 EXIT_BOOT = 4
+EXIT_REFUSED = 5
+EXIT_TIMEOUT = 6
 EXIT_INTERNAL = 99
 
 # ⛔ 与 mcp_stdio._SCHEMA_TYPE 的差异：这里补齐 list/dict（CLI 的 --json-schema
@@ -71,9 +83,22 @@ _CAP_COMMANDS: dict[str, str] = {
     "parse": "parse_text",
 }
 
+# V3.1 动作命令 → 动作注册表里的名字（port.list 是只读例外，不在此表）。
+_ACT_COMMANDS: dict[str, str] = {
+    "act.port.open": "port.open",
+    "act.port.close": "port.close",
+    "act.port.send": "port.send",
+    "act.record.start": "record.start",
+    "act.record.stop": "record.stop",
+    "act.vehicle.select": "vehicle.select",
+    "act.settings.set": "settings.set",
+    "act.export.csv": "export.csv",
+}
+
 # --format text 只对这几种命令生效；其余命令忽略 text 照旧出 envelope。
 _TEXT_CMDS = frozenset({"version", "cap.list", "cap.describe",
-                        "status", "doctor", "help"})
+                        "status", "doctor", "help",
+                        "act.list", "act.describe"})
 
 _GLOBAL_FLAGS = frozenset({"--pretty", "--verbose", "--version", "-h", "--help"})
 
@@ -149,6 +174,44 @@ def _build_parser() -> argparse.ArgumentParser:
     mcp_payload = root.add_parser("mcp-payload", add_help=False, help="导出硬件 MCP 接入包")
     mcp_payload.add_argument("--out", default=None)
 
+    # ---- V3.1 动作层：全部 mutating，必须带 --yes 才能进入 action_api ----
+    port = root.add_parser("port", add_help=False, help="串口枚举（只读）")
+    port.add_subparsers(dest="action").add_parser(
+        "list", add_help=False, help="列出本机串口")
+
+    act = root.add_parser("act", add_help=False, help="动作命令（写操作，需 --yes）")
+    act_sub = act.add_subparsers(dest="action")
+    act_list = act_sub.add_parser("list", add_help=False, help="列出 8 个动作")
+    act_list.add_argument("--requires", choices=("gui", "local"), default=None)
+    act_list.add_argument("--json-schema", action="store_true", dest="json_schema")
+    act_desc = act_sub.add_parser("describe", add_help=False, help="查看一个动作")
+    act_desc.add_argument("name")
+
+    act_port = act_sub.add_parser("port", add_help=False)
+    port_actions = act_port.add_subparsers(dest="subaction")
+    po = port_actions.add_parser("open", add_help=False)
+    po.add_argument("--port", default="")
+    port_actions.add_parser("close", add_help=False)
+    ps = port_actions.add_parser("send", add_help=False)
+    ps.add_argument("--data", default="")
+    ps.add_argument("--hex", default="")
+
+    act_record = act_sub.add_parser("record", add_help=False)
+    record_actions = act_record.add_subparsers(dest="subaction")
+    rs = record_actions.add_parser("start", add_help=False)
+    rs.add_argument("--path", default="")
+    rs.add_argument("--append", action="store_true")
+    record_actions.add_parser("stop", add_help=False)
+
+    act_vehicle = act_sub.add_parser("vehicle", add_help=False)
+    act_vehicle.add_subparsers(dest="subaction").add_parser("select", add_help=False)
+
+    act_settings = act_sub.add_parser("settings", add_help=False)
+    act_settings.add_subparsers(dest="subaction").add_parser("set", add_help=False)
+
+    act_export = act_sub.add_parser("export", add_help=False)
+    act_export.add_subparsers(dest="subaction").add_parser("csv", add_help=False)
+
     help_cmd = root.add_parser("help", add_help=False, help="查看命令帮助")
     help_cmd.add_argument("group", nargs="?", default=None)
     return parser
@@ -156,8 +219,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _split_global(argv: list[str]) -> tuple[dict, list[str]]:
     """从 argv 中摘出全局选项（允许出现在命令前后），返回 (选项, 剩余 token)。"""
-    opts: dict = {"pretty": False, "format": "json",
-                  "verbose": False, "version": False, "help": False}
+    opts: dict = {"pretty": False, "format": "json", "verbose": False,
+                  "version": False, "help": False, "yes": False}
     rest: list[str] = []
     index = 0
     while index < len(argv):
@@ -168,6 +231,8 @@ def _split_global(argv: list[str]) -> tuple[dict, list[str]]:
             opts["verbose"] = True
         elif token == "--version":
             opts["version"] = True
+        elif token == "--yes":
+            opts["yes"] = True
         elif token in ("-h", "--help"):
             opts["help"] = True
         elif token == "--format" or token.startswith("--format="):
@@ -262,7 +327,8 @@ def _build_params(name: str, pairs: dict[str, object]) -> dict:
 
 # ---------------------------------------------------------------- envelope
 def _envelope(cmd: str, *, data=None, error=None, ok=None, warnings=None,
-              degraded=None, started: float | None = None) -> dict:
+              degraded=None, started: float | None = None,
+              channel: str | None = None, audit_id: str | None = None) -> dict:
     """构造固定键集合的 envelope（键多一个少一个都是契约破坏）。"""
     if ok is None:
         ok = error is None
@@ -275,7 +341,8 @@ def _envelope(cmd: str, *, data=None, error=None, ok=None, warnings=None,
         "error": error,
         "warnings": list(warnings or []),
         "meta": {"version": version.VERSION, "elapsed_ms": elapsed_ms,
-                 "p1_degraded": list(degraded or [])},
+                 "p1_degraded": list(degraded or []),
+                 "channel": channel, "audit_id": audit_id},
     }
 
 
@@ -517,6 +584,19 @@ _HELP_GROUPS: dict[str, tuple[str, ...]] = {
         "mcp-config capabilities|hardware|both [--out FILE]",
         "mcp-payload [--out FILE]                    导出硬件 MCP 接入包",
     ),
+    "act": (
+        "act list [--requires gui|local] [--json-schema]  列出 8 个写动作",
+        "act describe NAME                                查看一个动作",
+        "act port open|close|send --yes                   串口动作（GUI 独占）",
+        "act record start|stop --yes                      录制接收原文",
+        "act vehicle select --name NAME --yes             切换车号",
+        "act settings set --key K --value V --yes         改一个设置项",
+        "act export csv --path FILE [--days 7] --yes      导出会话 CSV",
+        "⚠ 动作需 GUI 正在运行且设置里已开启命令行控制；--yes 必须显式给",
+    ),
+    "port": (
+        "port list                                        只读枚举本机串口",
+    ),
     "other": (
         "parse [--text 报文 | --params-json @file]   解析 BMS 文本",
         "status                                      一键只读状态快照",
@@ -546,14 +626,101 @@ def _help_payload(group: str | None) -> dict:
             "text": lines}
 
 
+# ---------------------------------------------------------------- 动作执行
+def _act_exit_code(error: dict | None) -> int:
+    """动作错误 → 退出码（Refused 5 / Timeout 6 / Usage 2 / 其余 1）。"""
+    if not error:
+        return EXIT_OK
+    kind = str(error.get("type") or "")
+    if kind == "Refused":
+        return EXIT_REFUSED
+    if kind == "Timeout":
+        return EXIT_TIMEOUT
+    if kind == "UsageError":
+        return EXIT_USAGE
+    return EXIT_CAP
+
+
+def _refuse_no_confirm(cmd: str, sink, opts: dict, started: float) -> int:
+    """第一道 --yes 门控：连参数都不解析就拒绝，避免探测绕过。"""
+    env = _envelope(
+        cmd, data=None, ok=False,
+        error={"type": "Refused", "reason": "NO_CONFIRM",
+               "message": "需要 --yes 确认写操作（或设置 SERIALASSISTANT_CLI_YES=1）"},
+        started=started, channel="gui", audit_id=None)
+    _write(sink, env, opts["format"], cmd, opts["pretty"])
+    return EXIT_REFUSED
+
+
+def _call_act(cmd: str, name: str, params: dict, sink, opts: dict,
+              started: float, verbose: bool) -> int:
+    """第二道门在 action_api.call()；这里只负责 ctx、审计与退出码映射。"""
+    audit_id = secrets.token_hex(6)              # 12 hex，与审计行同值
+    ctx = {"yes": True, "audit_id": audit_id, "window": None,
+           "client": cli_link.ControlClient()}
+    result = action_api.call(name, params, ctx=ctx)
+    error = result["error"]
+    ok = bool(result["ok"])
+    code = _act_exit_code(error)
+    if verbose:
+        elapsed_ms = int(round((time.perf_counter() - started) * 1000))
+        _err(_audit_line(name, audit_id, ok, elapsed_ms))
+    env = _envelope(cmd, data=result["data"], error=error, ok=ok,
+                    started=started, channel="gui", audit_id=audit_id)
+    _write(sink, env, opts["format"], cmd, opts["pretty"])
+    return code
+
+
+def _act_schema_view(spec: dict) -> dict:
+    """动作规格 → 带 inputSchema 的描述（与 cap list --json-schema 同形）。"""
+    props = {key: {"type": _SCHEMA_TYPE.get(py_type, "string")}
+             for key, py_type in (spec.get("params") or {}).items()}
+    return {"name": spec["name"], "description": spec["description"],
+            "mutating": spec["mutating"], "channel": spec["channel"],
+            "requires": spec["requires"],
+            "inputSchema": {"type": "object", "properties": props,
+                            "required": list(props)}}
+
+
 # ---------------------------------------------------------------- 调度
 def _cmd_label(ns: argparse.Namespace) -> str:
-    """argparse 结果 → envelope 的 ``cmd`` 字段。"""
+    """argparse 结果 → envelope 的 ``cmd`` 字段（支持 act 的三级命令）。"""
     command = getattr(ns, "command", None)
     if not command:
         raise UsageError("缺少命令（试试 --cli help）")
     action = getattr(ns, "action", None)
+    subaction = getattr(ns, "subaction", None)
+    if subaction:
+        return f"{command}.{action}.{subaction}"
     return f"{command}.{action}" if action else command
+
+
+def _act_params(ns: argparse.Namespace, extra: list[str]) -> dict:
+    """把 argparse 已识别的选项 + extras 合成 action_api 的参数 dict。
+
+    CLI 的 ``--append-crlf`` / ``--recording-id`` 用连字符，注册表用下划线；
+    这里统一归一。``--params-json`` 仍可用但与简写互斥。
+    """
+    raw = _parse_pairs(extra)
+    from_json = raw.pop("params-json", None)
+    params: dict = {key.replace("-", "_"): value for key, value in raw.items()}
+    if from_json is not None:
+        if params:
+            raise UsageError("--params-json 不可与 --key value 简写混用")
+        params.update(_load_params_json(from_json))
+    for key in ("port", "data", "hex", "path"):
+        value = getattr(ns, key, None)
+        if value:
+            params[key] = value
+    if getattr(ns, "append", False):
+        params["append"] = True
+    return params
+
+
+def _audit_line(name: str, audit_id: str, ok: bool, elapsed_ms: int) -> str:
+    """审计行格式（只有 --verbose 才写 stderr，默认 stderr 必须为空）。"""
+    return (f"action={name} audit_id={audit_id} channel=gui "
+            f"ok={'true' if ok else 'false'} elapsed_ms={elapsed_ms}")
 
 
 def _dispatch(argv: list[str], sink, *, verbose: bool = False,
@@ -576,9 +743,43 @@ def _dispatch(argv: list[str], sink, *, verbose: bool = False,
             rest = ["version"]
         ns, extra = _build_parser().parse_known_args(rest)
         cmd = _cmd_label(ns)
-        # 能力命令的 extras 就是 --key value 片段；其它命令不许有多余 token。
-        if extra and cmd not in set(_CAP_COMMANDS) | {"cap.call", "soc.cfg"}:
+        # 能力/动作命令的 extras 就是 --key value 片段；其它命令不许有多余 token。
+        if extra and cmd not in (set(_CAP_COMMANDS) | {"cap.call", "soc.cfg"}
+                                 | set(_ACT_COMMANDS)):
             raise UsageError("unrecognized arguments: " + " ".join(extra))
+        yes = bool(opts["yes"]) or os.environ.get("SERIALASSISTANT_CLI_YES") == "1"
+        if cmd in _ACT_COMMANDS and not yes:
+            return _refuse_no_confirm(cmd, sink, opts, started)
+
+        if cmd in _ACT_COMMANDS:
+            return _call_act(cmd, _ACT_COMMANDS[cmd], _act_params(ns, extra),
+                             sink, opts, started, verbose)
+        if cmd == "port.list":
+            # 只读例外：直接枚举，不进 action_api（保住 act 全 mutating）。
+            import serial_io
+            ports = serial_io.list_serial_ports()
+            data = [{"port": name, "description": desc} for name, desc in ports]
+            env = _envelope(cmd, data=data, started=started)
+            _write(sink, env, opts["format"], cmd, opts["pretty"])
+            return EXIT_OK
+        if cmd == "act.list":
+            actions = action_api.list_actions()
+            if ns.requires:
+                actions = [item for item in actions
+                           if item["channel"] == ns.requires]
+            data = ([_act_schema_view(item) for item in actions] if ns.json_schema
+                    else actions)
+            env = _envelope(cmd, data=data, started=started)
+            _write(sink, env, opts["format"], cmd, opts["pretty"])
+            return EXIT_OK
+        if cmd == "act.describe":
+            spec = next((item for item in action_api.list_actions()
+                         if item["name"] == ns.name), None)
+            if spec is None:
+                raise UsageError(f"未知动作：{ns.name}")
+            env = _envelope(cmd, data=_act_schema_view(spec), started=started)
+            _write(sink, env, opts["format"], cmd, opts["pretty"])
+            return EXIT_OK
 
         if cmd in _CAP_COMMANDS:
             return _call_cap(cmd, _CAP_COMMANDS[cmd], extra, sink,
