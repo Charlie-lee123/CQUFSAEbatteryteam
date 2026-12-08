@@ -134,7 +134,12 @@ a = Analysis(
                    #    已被主程序顺带收进来 —— 所以只补这两个。
                    # ⛔ 别顺手加 mcp/serial_assistant_mcp.py 的依赖（serial、
                    #    mcp SDK）：那是另一件事，用户仍按接入包自建 venv。
-                   'capability_api', 'mcp_stdio'],
+                   'capability_api', 'mcp_stdio',
+                   # ---- 2026-12-08 产品级只读 CLI（--cli）----
+                   # 同 --mcp-serve：cli 只在 main.py 的早分发块里被 import，
+                   # PyInstaller 静态分析看不到；cli_io 是它的函数内依赖。
+                   # ⛔ 漏收会让用户拿到 exe 后 --cli 报 "No module named cli"。
+                   'cli', 'cli_io'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

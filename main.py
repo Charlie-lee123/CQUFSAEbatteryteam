@@ -42,6 +42,20 @@ if "--mcp-serve" in sys.argv:
     import mcp_stdio
     sys.exit(mcp_stdio.serve())
 
+# ---- 产品级只读 CLI（stdio 管道式）：**也必须早于所有 Qt import** ------------
+# 一行命令 + 管道捕获，给 AI / 脚本 / CI 用；与 --mcp-serve 是两条并列入口。
+# ⛔ 严格 argv[1] == "--cli"，不用 `"--cli" in sys.argv`：避免用户把这两个字
+#    混进 GUI 参数时误截。CLI 进程全程不建窗口、不读主题、不播开屏、不 init 日志。
+# ⛔ 只捕获 CLI 模块 bootstrap 失败（依赖缺失等 → 4）；业务错误由 cli.main()
+#    自己转成 envelope + 退出码，并负责 sys.stdout 不可用时的 3。
+if len(sys.argv) > 1 and sys.argv[1] == "--cli":
+    try:
+        import cli
+    except Exception as exc:
+        sys.stderr.write(f"cli: bootstrap failed: {type(exc).__name__}: {exc}\n")
+        sys.exit(4)
+    sys.exit(cli.main(sys.argv[1:]))
+
 # 软件版本号（发布 / 备份以它为准，git 上同时打同名 tag）。
 # 唯一出处是 version.py：main 一被 import 就会拉起 MainWindow，
 # 其它模块（如设置面板）要从 version.py 取，不能反向 import 这里。

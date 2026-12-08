@@ -8868,6 +8868,9 @@ def check_layer_isolation() -> None:
         # mcp_stdio 是 exe 自带的 stdio 服务（--mcp-serve），只 import
         # capability_api + 标准库，和 mcp_bridge 同层。
         "mcp_stdio": 1,
+        # cli_io 是纯 stdio/参数工具（零内部依赖）；cli 是命令层，依赖
+        # capability_api / mcp_bridge / soc_est / version / cli_io → L2。
+        "cli_io": 0, "cli": 2,
         # L2
         "rx_store": 2, "ui_brand": 2, "ui_highlight": 2, "ui_surface": 2,
         "updater": 2, "vehicle_share": 2,
@@ -9093,6 +9096,313 @@ def check_v211_features() -> None:
         "末轮签名被尾部空行污染（strip(\"\\n\") 失效）"
 
 
+# --------------------------------------------------------------- CLI（P0 只读）
+#
+# 2026-12-08 新增：与 ``--mcp-serve`` 并列的第二条入口（``--cli``）。这组检查
+# **不构造窗口**，全部在进程内调 ``cli._dispatch`` 或起一个干净子进程；
+# 命名统一以 "CLI " 开头，报告里能与原有 43 条清楚区分。
+def _cli_dispatch(tokens: list[str]):
+    """进程内跑一条 CLI 命令，返回 (退出码, envelope dict)。"""
+    import io as _io
+    import cli as _cli
+    sink = _io.StringIO()
+    code = _cli._dispatch(tokens, sink)
+    return code, json.loads(sink.getvalue())
+
+
+def check_cli_parser() -> None:
+    """命令树：全部 P0 命令可解析；未知 group/action 与全局选项解析正确。"""
+    import cli as _cli
+    from cli_io import UsageError as _UsageError
+
+    parser = _cli._build_parser()
+    cases = (
+        ["version"], ["cap", "list"], ["cap", "list", "--requires", "none"],
+        ["cap", "describe", "ocv_from_soc"], ["cap", "call", "ocv_from_soc"],
+        ["vehicles", "list"], ["vehicles", "current"], ["vehicles", "profile"],
+        ["soc", "ocv"], ["soc", "from-ocv"], ["soc", "estimate"],
+        ["soc", "ekf4"], ["soc", "cfg"],
+        ["rx", "latest"], ["rx", "round"], ["rx", "range"],
+        ["rx", "diagnose"], ["rx", "store-info"],
+        ["parse"], ["status"], ["doctor"],
+        ["mcp-config", "capabilities"], ["mcp-config", "hardware"],
+        ["mcp-config", "both"], ["mcp-payload"], ["help"],
+    )
+    for tokens in cases:
+        ns, _extra = parser.parse_known_args(tokens)
+        assert _cli._cmd_label(ns), tokens
+    for bad in (["bogus"], ["soc", "bogus"], ["cap", "bogus"]):
+        try:
+            parser.parse_known_args(bad)
+        except _UsageError:
+            pass
+        else:
+            raise AssertionError(f"未知命令未报 UsageError：{bad}")
+    opts, rest = _cli._split_global(
+        ["--pretty", "--format", "text", "version", "--verbose"])
+    assert opts == {"pretty": True, "format": "text", "verbose": True,
+                    "version": False, "help": False}, opts
+    assert rest == ["version"], rest
+
+
+def check_cli_coerce() -> None:
+    """参数转型：str/int/float/bool/list/dict 与未知 key 的拒绝。"""
+    import cli_io
+
+    spec = {"s": "str", "i": "int", "f": "float", "b": "bool",
+            "l": "list", "d": "dict"}
+    out = cli_io.coerce_params(spec, {
+        "s": "abc", "i": "7", "f": "2.5", "b": "true",
+        "l": "[1, 2]", "d": '{"k": 1}',
+    })
+    assert out == {"s": "abc", "i": 7, "f": 2.5, "b": True,
+                   "l": [1, 2], "d": {"k": 1}}, out
+    assert cli_io.coerce_params({"b": "bool"}, {"b": True})["b"] is True
+    assert cli_io.coerce_params({"b": "bool"}, {"b": False})["b"] is False
+    assert cli_io.coerce_params({"b": "bool"}, {"b": "no"})["b"] is False
+    for bad in ({"nope": "1"}, {"i": "abc"}, {"l": "{}"},
+                {"d": "[]"}, {"s": True}):
+        try:
+            cli_io.coerce_params(spec, bad)
+        except cli_io.UsageError:
+            pass
+        else:
+            raise AssertionError(f"坏参数未被拒绝：{bad}")
+
+
+def check_cli_at_file() -> None:
+    """@file 守卫：正常读取；拒绝 ..、NUL、>1MiB、非 object、坏 JSON。"""
+    import tempfile as _tf
+    import cli_io
+
+    with _tf.TemporaryDirectory() as td:
+        good = Path(td) / "params.json"
+        good.write_text('{"soc": 50}', encoding="utf-8")
+        assert cli_io.load_at_file(str(good)) == {"soc": 50}
+        list_file = Path(td) / "table.json"
+        list_file.write_text("[[0, 3.0], [100, 4.2]]", encoding="utf-8")
+        assert cli_io.coerce_params(
+            {"table": "list"}, {"table": "@" + str(list_file)})["table"] == [
+                [0, 3.0], [100, 4.2]]
+        bad_type = Path(td) / "array.json"
+        bad_type.write_text("[1, 2]", encoding="utf-8")
+        huge = Path(td) / "huge.json"
+        huge.write_text("{}" + " " * ((1 << 20) + 1), encoding="utf-8")
+        broken = Path(td) / "broken.json"
+        broken.write_text("{bad", encoding="utf-8")
+        for path in (str(bad_type), str(huge), str(broken),
+                     str(good) + "\x00", "sub/../params.json"):
+            try:
+                cli_io.load_at_file(path)
+            except cli_io.UsageError:
+                pass
+            else:
+                raise AssertionError(f"非法 @file 未被拒绝：{path!r}")
+        try:
+            cli_io.resolve_out_path("a/../b")
+        except cli_io.UsageError:
+            pass
+        else:
+            raise AssertionError("--out 的路径穿越未被拒绝")
+
+
+def check_cli_envelope() -> None:
+    """envelope：单行、UTF-8、allow_nan=False、键集合固定。"""
+    import io as _io
+    import cli as _cli
+
+    sink = _io.StringIO()
+    _cli._emit_envelope(
+        sink, _cli._envelope("t", data={"中文": "值"}))
+    raw = sink.getvalue()
+    assert raw.count("\n") == 1 and raw.endswith("\n"), repr(raw)
+    assert "\r" not in raw and "\\u" not in raw, repr(raw)
+    parsed = json.loads(raw)
+    assert set(parsed) == {"schema", "ok", "cmd", "data", "error",
+                           "warnings", "meta"}, parsed
+    assert parsed["schema"] == "serialassistant.cli/1"
+    assert set(parsed["meta"]) == {"version", "elapsed_ms", "p1_degraded"}
+    bad_sink = _io.StringIO()
+    try:
+        _cli._emit_envelope(bad_sink, {"x": float("nan")})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("allow_nan=False 未生效")
+
+
+def check_cli_cap_equivalence() -> None:
+    """语义命令与 cap.call 必须与 capability_api.call() 逐字一致。"""
+    import capability_api as _cap
+
+    expected = _cap.call("ocv_from_soc", {"soc": 50.0})["data"]
+    assert isinstance(expected, (int, float)), expected
+    for tokens in (
+        ["cap", "call", "ocv_from_soc", "--soc", "50"],
+        ["cap", "call", "ocv_from_soc", "--params-json", '{"soc":50}'],
+        ["soc", "ocv", "--soc", "50"],
+    ):
+        code, env = _cli_dispatch(tokens)
+        assert code == 0 and env["data"] == expected, (tokens, code, env)
+        assert env["error"] is None, (tokens, env["error"])
+    code, env = _cli_dispatch(["version"])
+    assert code == 0 and env["data"] == _cap.call("version_info", {})["data"]
+
+
+def check_cli_error_types() -> None:
+    """错误类型透传：UnknownTool / InvalidParams / UsageError / Unavailable。"""
+    import capability_api as _cap
+
+    cases = (
+        (["cap", "call", "nope"], 1, "UnknownTool"),
+        (["cap", "call", "ocv_from_soc", "--soc", "abc"], 2, "UsageError"),
+        (["cap", "call", "ocv_from_soc", "--nope", "1"], 2, "UsageError"),
+        (["cap", "call", "rx_history_labels", "--folder", "../../x"],
+         1, "InvalidParams"),
+        (["cap", "call", "ocv_from_soc", "--params-json", "{bad"],
+         2, "UsageError"),
+        (["cap", "call", "ocv_from_soc", "--params-json", '{"soc":50}',
+          "--soc", "50"], 2, "UsageError"),
+        (["bogus"], 2, "UsageError"),
+    )
+    for tokens, want_code, want_type in cases:
+        code, env = _cli_dispatch(tokens)
+        assert code == want_code and env["error"]["type"] == want_type, (
+            tokens, code, env["error"])
+
+    real_call = _cap.call
+
+    def _unavailable(name, params):
+        if name == "version_info":
+            return {"ok": False, "data": None,
+                    "error": {"type": "Unavailable", "message": "模拟 P1 不可用"}}
+        return real_call(name, params)
+
+    _cap.call = _unavailable
+    try:
+        code, env = _cli_dispatch(["version"])
+        assert code == 1 and env["error"]["type"] == "Unavailable", env
+    finally:
+        _cap.call = real_call
+
+
+def check_cli_readonly_contract() -> None:
+    """只读契约：32 项全部 mutating is False，CLI 不引入任何写能力。"""
+    import capability_api as _cap
+
+    tools = _cap.list_tools()
+    assert len(tools) == 32, len(tools)
+    assert all(item["mutating"] is False for item in tools)
+    code, env = _cli_dispatch(["cap", "list"])
+    assert code == 0 and len(env["data"]) == 32
+    assert all(item["mutating"] is False for item in env["data"])
+    code, env = _cli_dispatch(["cap", "list", "--json-schema"])
+    assert code == 0
+    assert all(item["inputSchema"]["type"] == "object" for item in env["data"])
+
+
+def check_cli_no_gui_modules() -> None:
+    """全部 P0 命令跑完后，干净进程里不得出现 QtWidgets/main_window/ui_theme。"""
+    root = Path(__file__).resolve().parent
+    source = (root / "main.py").read_text(encoding="utf-8")
+    assert source.index('sys.argv[1] == "--cli"') < source.index(
+        "from PySide6.QtCore import"), "CLI 早分发必须早于所有 Qt import"
+    commands = [
+        ["version"], ["cap", "list"], ["cap", "describe", "ocv_from_soc"],
+        ["cap", "call", "ocv_from_soc", "--soc", "50"],
+        ["vehicles", "list"], ["vehicles", "current"], ["vehicles", "profile"],
+        ["soc", "ocv", "--soc", "50"], ["soc", "cfg"],
+        ["rx", "latest", "--limit", "1"], ["rx", "store-info"],
+        ["parse", "--params-json", '{"text":""}'],
+        ["status"], ["doctor"], ["mcp-config", "capabilities"], ["help"],
+    ]
+    probe = (
+        "import io, json, sys\n"
+        "import cli\n"
+        "codes = [cli._dispatch(c, io.StringIO()) for c in json.loads(sys.argv[1])]\n"
+        "bad = [m for m in ('PySide6.QtWidgets', 'main_window', 'ui_theme') "
+        "if m in sys.modules]\n"
+        "print(json.dumps({'codes': codes, 'bad': bad}))\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", probe, json.dumps(commands)],
+                          cwd=str(root), capture_output=True, text=True,
+                          encoding="utf-8", timeout=120)
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert not payload["bad"], payload["bad"]
+    assert all(code in (0, 1) for code in payload["codes"]), payload["codes"]
+
+
+def check_cli_status_doctor() -> None:
+    """组合命令：status/doctor 的 checks[] 结构与 degraded 语义。"""
+    import capability_api as _cap
+
+    code, env = _cli_dispatch(["status"])
+    assert code == 0 and env["ok"] is True, env
+    checks = env["data"]["checks"]
+    assert {"version", "driver", "current_vehicle", "rx_store"} <= {
+        item["name"] for item in checks}
+    assert all({"name", "ok", "data", "error"} <= set(item) for item in checks)
+
+    code, env = _cli_dispatch(["doctor"])
+    assert code == 0 and env["ok"] is True, env
+    checks = env["data"]["checks"]
+    assert {item["name"] for item in checks} == {
+        "core", "pyside6", "rx_store", "ocv_table", "driver"}
+    assert all(item["status"] in ("pass", "degraded", "fail") for item in checks)
+    assert set(env["data"]["summary"]) == {"pass", "degraded", "fail"}
+
+    real_call = _cap.call
+
+    def _p1_down(name, params):
+        if name == "customization_current_vehicle":
+            return {"ok": False, "data": None,
+                    "error": {"type": "Unavailable", "message": "模拟 P1 缺失"}}
+        return real_call(name, params)
+
+    _cap.call = _p1_down
+    try:
+        code, env = _cli_dispatch(["status"])
+        assert code == 0 and env["ok"] is True, env   # P1 降级不算失败
+        assert env["meta"]["p1_degraded"], env["meta"]
+    finally:
+        _cap.call = real_call
+
+
+def check_cli_mcp_config_text() -> None:
+    """mcp-config 三态、--out 落盘、--format text 不改变退出码。"""
+    import tempfile as _tf
+    import mcp_bridge as _mb
+
+    code, env = _cli_dispatch(["mcp-config", "capabilities"])
+    assert code == 0 and "--mcp-serve" in env["data"]["config"]
+    saved_home = _mb.MCP_HOME
+    with _tf.TemporaryDirectory() as td:
+        # manual_fields() 会 ensure_service() 落盘；临时改 HOME，不碰用户目录。
+        _mb.MCP_HOME = td
+        try:
+            code, env = _cli_dispatch(["mcp-config", "hardware"])
+            assert code == 0 and '"command": "<python>"' in env["data"]["config"]
+            code, env = _cli_dispatch(["mcp-config", "both"])
+            servers = json.loads(env["data"]["config"])["mcpServers"]
+            assert "serial-assistant" in servers
+            assert "serial-assistant-capabilities" in servers
+            out = str(Path(td) / "both.json")
+            code, env = _cli_dispatch(["mcp-config", "both", "--out", out])
+            assert code == 0 and Path(out).read_text(encoding="utf-8").strip()
+        finally:
+            _mb.MCP_HOME = saved_home
+    import io as _io
+    import cli as _cli
+
+    code_json, _ = _cli_dispatch(["version"])
+    # text 模式输出的是人类可读文本（不是 envelope），用原始 sink 取。
+    text_sink = _io.StringIO()
+    code_text = _cli._dispatch(["version", "--format", "text"], text_sink)
+    assert code_json == code_text == 0
+    assert "SerialAssistant 3.0" in text_sink.getvalue(), text_sink.getvalue()
+
+
 CHECKS = [
     ("v2.11 四功能（电压来源/工况/防息屏/标记）", check_v211_features),
     ("HEX 编解码", check_hex_codec),
@@ -9137,6 +9447,17 @@ CHECKS = [
     ("连接方式切换几何不跳", check_link_switch_stable),
     ("数据监控面板（独立窗口/样本/回看）", check_monitor_panel),
     ("架构分层隔离（零循环依赖）", check_layer_isolation),
+    # ---- CLI（P0 只读）新增 10 条：与上面原有 43 条分开报告 ----
+    ("CLI 命令树解析", check_cli_parser),
+    ("CLI 参数转型", check_cli_coerce),
+    ("CLI @file 文件守卫", check_cli_at_file),
+    ("CLI envelope 契约", check_cli_envelope),
+    ("CLI 语义命令与能力一致", check_cli_cap_equivalence),
+    ("CLI 错误类型透传", check_cli_error_types),
+    ("CLI 只读契约", check_cli_readonly_contract),
+    ("CLI 零 GUI 模块隔离", check_cli_no_gui_modules),
+    ("CLI status/doctor 组合", check_cli_status_doctor),
+    ("CLI mcp-config 与 text", check_cli_mcp_config_text),
 ]
 
 
@@ -9387,9 +9708,11 @@ _CHANGED_MAP = {
     # INSTALL_DISPLAY_NAMES 决定"安装版是否认得自己"，改名相关回归必须带上。
     "updater.py": ("自动更新模块", "改名无残留"),
     "version.py": ("自动更新模块", "安装包脚本"),
-    "mcp_bridge.py": ("MCP",),
-    "capability_api.py": ("MCP",),
+    "mcp_bridge.py": ("MCP", "CLI"),
+    "capability_api.py": ("MCP", "CLI"),
     "mcp_stdio.py": ("MCP",),
+    "cli.py": ("CLI",),
+    "cli_io.py": ("CLI",),
     "marks_model.py": ("v2.11 四功能", "定位最近异常"),
     "wake_lock.py": ("v2.11 四功能",),
     "soc_est.py": ("v2.11 四功能",),
