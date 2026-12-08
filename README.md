@@ -48,8 +48,20 @@
    换车换档案，不用每次手改三遍参数；接收区按模组排版。
 6. **能给 AI 用**——内置两个 MCP 服务：一个**读数据**（AI 直接看接收内容、判读
    越界/断线/BMS 错误，不抢串口），一个**操作串口**（开关口、收发、等回包）。
+7. **脚本 / CI 也能用**——`--cli` 一条命令拿一个单行 JSON、附退出码：32 个只读能力随便
+   调，8 个写动作（开关口 / 发送 / 录制…）需 `--yes` 且由界面执行，安全开关默认关闭。
 
 ## 近期版本
+
+### v3.1（2026-12-08）命令行 CLI · 动作能力（串口 / 录制 / 设置）
+
+**命令行也能读数据、也能动手**：新增 `--cli`，Qt 之前就早分发、不建窗口，提供 **32 个
+只读能力**（外加 `version` / `vehicles` / `soc` / `rx` / `parse` / `doctor` 等语义化命令），
+stdout **恰好一个单行 JSON**、带退出码，脚本 / CI / AI 都能直接调。另加 **8 个写动作**
+（开关串口、发送、录制起停、切车号、改单项设置、导出 CSV），一律要 `--yes`，且**必须由
+正在运行的界面执行**——CLI 自己不开串口。这些动作受设置 →「数据与接口」最下方独立小节
+「本地控制通道」里的「允许命令行控制（CLI/AI）」开关管控，**默认关闭**、CLI 无法自行
+打开。包体与 v3.0 基本持平（精确体积待出包后填入）。
 
 ### v3.0（2026-12-02）设置界面重排 · 串口设置逐项开关 · 代码瘦身
 
@@ -380,6 +392,163 @@ SerialAssistant.exe --mcp-payload D:\mcp.txt      # 指定路径
 
 ---
 
+## 交给 AI 用：命令行 CLI（V3.1）
+
+MCP 的前提是「客户端支持 MCP + 能挂一个长连接 stdio 进程」。但很多地方做不到这件事：
+CI 流水线、计划任务、批处理脚本、只会「执行一条命令、读 stdout、看退出码」的 Agent
+工具调用。所以 V3.1 补了一条 CLI 通路——**同样的 32 个只读能力**，结果是**一个单行
+JSON + 一个退出码**，任何能跑命令的环境都能接。
+
+CLI 额外还多出 **8 个写动作**（开关串口、发送、录制、切车号、改设置、导出 CSV）。
+它们有副作用，所以**一律要 `--yes`**，而且**必须由正在运行的界面执行**——CLI 进程自己
+不开串口、不写配置。
+
+### 三条最短的命令
+
+```bash
+SerialAssistant.exe --cli version > version.json
+SerialAssistant.exe --cli cap call ocv_from_soc --soc 50 > ocv.json
+SerialAssistant.exe --cli rx diagnose --limit 5 > diag.json
+```
+
+- 第一条：版本号与仓库地址。
+- 第二条：SOC 50% → OCV（`--soc 50` 是 `--params-json '{"soc": 50}'` 的简写）。
+- 第三条：判读最近 5 轮接收数据（越界 / 断线 / BMS 错误 + 电芯统计）。
+
+> ⚠️ 上面每条都写了 `> 文件`，是**必须的**——原因见下面「一条重要限制」。接了管道也行：
+> `SerialAssistant.exe --cli cap list | jq ".data.capabilities"`。
+
+### 一条重要限制：这是管道式 CLI，不是给手敲的
+
+本程序的 exe 是**无控制台**（`console=False`）构建。在**纯交互终端里直接手敲、既不重定向
+也不接管道**时，进程拿不到可写的 stdout 句柄，会**以退出码 3 结束且不弹任何窗口**——看着
+像"什么都没发生"。
+
+正确用法只有三种：
+
+1. 重定向到文件：`SerialAssistant.exe --cli version > out.json`
+2. 接管道：`SerialAssistant.exe --cli version | jq .`
+3. 由脚本 / 程序用 `subprocess` 之类的接口捕获 stdout。
+
+它的定位是**给 AI、脚本、CI 用的管道工具**，不是交互式命令行。
+
+### 输出契约：一次调用 = 一个 JSON 对象
+
+stdout **恰好输出一个 JSON 对象**，单行、UTF-8（中文不转义）、以 `\n` 结尾：
+
+```json
+{"schema":"serialassistant.cli/2","ok":true,"cmd":"cap.call","data":{...},"error":null,"warnings":[],"meta":{"version":"3.1","elapsed_ms":12,"p1_degraded":[],"channel":null,"audit_id":null}}
+```
+
+- `--pretty`：缩进多行输出（方便人看，机器解析别加）。
+- `--format text`：人类可读的纯文本（仍走 stdout，同样要重定向 / 管道）。
+- `error` 非空时 `ok` 为 `false`，且退出码非 0；`error.reason` 是稳定的机读原因码。
+
+退出码：
+
+| 码 | 含义 |
+| --- | --- |
+| `0` | 成功 |
+| `1` | 能力执行失败（请求合法，但数据 / 参数不满足） |
+| `2` | 用法错误（命令名或参数不认识） |
+| `3` | stdout 不可用（拿不到可写句柄，见上面的限制） |
+| `4` | 依赖失败（缺模块等启动期依赖） |
+| `5` | 动作被拒（缺 `--yes` / 控制开关没开 / 串口忙 / 没有界面在跑） |
+| `6` | 超时（界面没在时限内回包） |
+| `99` | 内部异常 |
+
+### 32 个只读能力：语义化命令 + 通用出口
+
+常用的事有现成命令：
+
+| 命令 | 作用 |
+| --- | --- |
+| `version` | 版本号与仓库地址 |
+| `vehicles list` / `current` / `profile` | 车辆档案：赛季 / 车号 / 逐模组结构 |
+| `soc ocv` / `from-ocv` / `estimate` / `ekf4` / `cfg` | SOC / OCV / EKF 纯计算（不碰硬件） |
+| `rx latest` / `round` / `range` / `diagnose` / `store-info` | 读接收内容与判读 |
+| `parse` | 解析一段 BMS 报文文本 |
+| `status` | 一键只读状态快照 |
+| `doctor` | 体检：核心 / PySide6 / 库 / OCV / 驱动 |
+| `mcp-config capabilities` / `hardware` / `both` | 生成 MCP 接入配置 |
+| `mcp-payload` | 导出硬件 MCP 接入包 |
+| `port list` | 串口枚举（附带占用提示） |
+
+剩下没有专属命令的能力，走通用出口：
+
+```bash
+SerialAssistant.exe --cli cap list > caps.json                      # 列出全部 32 个
+SerialAssistant.exe --cli cap describe rx_diagnose > d.json         # 看参数
+SerialAssistant.exe --cli cap call rx_diagnose --params-json @p.json  # 复杂参数从文件读
+```
+
+参数三种写法等价：`--params-json '{"soc": 50}'`、简写 `--soc 50`、`@file.json`。
+
+### 8 个写动作（全部有副作用，全部要 `--yes`）
+
+| 命令 | 作用 |
+| --- | --- |
+| `--cli act port open --port COM3 [--baudrate 115200] --yes` | 让界面开串口（异步，等建链结果） |
+| `--cli act port close [--port COM3] --yes` | 关串口 |
+| `--cli act port send --data "AT" --yes` | 发文本（单次 ≤ 4096 B；HEX 用 `--hex 4144`） |
+| `--cli act record start --path out.raw [--append] --yes` | 录制接收原文到文件 |
+| `--cli act record stop [--recording-id ID] --yes` | 停止录制并汇总 |
+| `--cli act vehicle select --name "1号车" --yes` | 切车号（同步刷新徽标 / SOC / 历史目标） |
+| `--cli act settings set --key <键> --value <值> --yes` | 改**一个**设置项（白名单校验） |
+| `--cli act export csv --path out.csv [--days 7] --yes` | 导出会话数据 CSV |
+
+```bash
+SerialAssistant.exe --cli act list > acts.json          # 列全部动作（mutating 恒为 true）
+SerialAssistant.exe --cli act describe port.open > d.json
+SerialAssistant.exe --cli act port open --port COM3 --yes > r.json
+SerialAssistant.exe --cli act record start --path D:\cap.raw --yes > r.json
+```
+
+- 少了 `--yes` → 退出码 `5`，`error.reason = NO_CONFIRM`，动作**不会执行**。
+- 在 CI 里可以设环境变量 `SERIALASSISTANT_CLI_YES=1` 免写 `--yes`——但**仍必须显式设置**，
+  默认绝不隐式确认。
+- `mutating` 为 `true` 的（8 个动作）与 32 个只读能力的 `mutating = false` 严格互斥，
+  `act list` 里列出来的每一项都是写操作。
+
+### 先打开「允许命令行控制（CLI/AI）」
+
+动作要落到界面上执行，所以界面侧要有个门——它是设置面板里一个**独立小节**：
+
+1. 打开设置，滚到「数据与接口」大区**最下方**的「**本地控制通道**」
+   （它排在这一区最后一节：日志 → 接收历史 → 会话数据库 → 协议 → MCP Service → **本地控制通道**）
+2. 在这个小节里打开 **「允许命令行控制（CLI/AI）」**（**默认关闭**，只能人手动打开一次）
+3. 之后 CLI 动作才能连上界面
+
+开启后，界面进程只在 `127.0.0.1` 的**随机端口**上监听，凭据写在
+`%LOCALAPPDATA%\MimoWorks\SerialAssistant\ctl.json`（48 位十六进制 token）。只接受本机
+连接、逐请求校验 token；同一时刻只处理一个请求，并发的第二个直接返回 `SERVER_BUSY`。
+界面退出时控制通道自动关闭、凭据文件一并删除。关着的时候**不监听任何端口**，CLI 动作
+一律 `CONTROL_DISABLED`（退出码 5）。
+
+⛔ CLI **不能自己打开这个开关**：`settings set --key cli_control` 会被显式拒绝——否则
+任何脚本都能先给自己提权再动手。
+
+### 串口仲裁：三条行为承诺
+
+动作里的开串口**不是抢占**，规则写死：
+
+- **同口已连接** → 幂等成功，不会重开、不会打断正在收的数据。
+- **异口已连接** → **拒绝**（`PORT_BUSY`），**绝不自动切换**（自动换口等于静默丢数据）。
+  脚本要换口，必须先 `port close` 再 `port open`。
+- **正在建链** → 拒绝（`OPEN_IN_PROGRESS`），等结果出来再试。
+
+另外：没开串口就发送 → `NO_PORT`；蓝牙广播模式下发送 → `BLE_READONLY`（广播是单向的）。
+V3.1 **不提供** `--force`，以上情况只能由调用方按顺序纠正。
+
+### 和 MCP 是什么关系
+
+不替代，是并集。MCP 面向「支持 MCP 的客户端 + 长连接 stdio」（比如桌面 Agent 一直挂着
+一条会话）；CLI 面向「任何能执行命令的脚本 / CI / 工具调用」，一次一命令、单行 JSON、
+靠退出码判断成败。两者读的是**同一批 32 个能力**，可以同时用、互不干扰；CLI 额外多了
+8 个写动作。要长期对话式接入用 MCP，要进流水线 / 批处理用 CLI。
+
+---
+
 ## 快速上手
 
 ### 安装
@@ -439,6 +608,12 @@ BMS ERROR               ← BMS 状态（橙），到此为止：其后的数值
 | `splash_anim.py` / `splash_motion.py` | 开屏动画（真高斯模糊 + 纯 QPainter 几何） |
 | `mcp_bridge.py` / `mcp_stdio.py` | MCP 两个服务的接入文案与实现：`mcp_bridge` 生成给 Agent 的接入包，`mcp_stdio` 是 exe 自带的 stdio 服务（`--mcp-serve`） |
 | `mcp/` | 9 工具串口服务的源码（随包发布，由用户自建 venv 运行） |
+| `cli.py` | 命令行入口（`--cli`，Qt 之前早分发）：命令树、输出契约（单行 JSON + 退出码）、只读命令与 `act` 动作分发 |
+| `cli_io.py` | CLI 的 stdio 与参数辅助：stdout 编码 / 换行 / envelope 组装，`--params-json` / `--soc 50` 简写 / `@file.json` 解析 |
+| `action_api.py` | 动作门面：8 个 mutating 动作的白名单校验与执行（`--yes`、串口仲裁、转发给界面） |
+| `cli_link.py` | CLI 侧控制通道客户端：纯 stdlib socket（不 import Qt），token 校验，失败归类 `NO_GUI` / `CONTROL_DISABLED` / 超时 |
+| `cli_control.py` | 界面侧控制通道：`QTcpServer` 只监听 `127.0.0.1` 随机端口，单请求在途，退出即删凭据 |
+| `rx_recorder.py` | 录制状态机：把接收原文落盘，停止时汇总时长 / 字节数 |
 | `dlc_host.py` | 可选 DLC 运行时：发现 / 校验 / 安装 / 加载 / 管理对话框（插件本体不进包） |
 | `heartbeatDLC/` | 首个 DLC 源码（独立分发成 `发布/heartbeatDLC-1.0.0.zip`），见其 README |
 | `selftest.py` | 自测套件 |
@@ -514,6 +689,7 @@ QT_QPA_PLATFORM=windows .venv/Scripts/python.exe selftest.py
 | v2.8 | 2026-11-12 | **包体 −33%**：单文件 49.5 → **33.0MB**、安装包 50.9 → 35.7MB（numpy 改可选 —— 只服务开屏模糊却带进 19.6MB OpenBLAS；mp4 / poster 占位素材换小文件；清约 100 行死代码）。**第一次装好就能直接读数据**：自带 5 家 USB 转串口驱动（STLink / CH340 / CP2102 / FT232 / PL2303，离线可装，只在「插着设备 + 我们带了 + 驱动库里没有」时才问一次）；8 秒收不到字节就在状态栏指出「波特率 / 接线 / 是否上电」；修掉驱动安装三处误判。**并入 v2.7 全部内容**（SOC 估算、四状态 EKF 默认关、心率 DLC、电流判序修正、历史回看时间戳 `[--:--:--]` 绝不伪造）。 |
 | v2.9 | 2026-11-18 | **最大化时保留任务栏**（开关，默认关 —— 真全屏）、**车号切换叠影根治**（整片高斯模糊取代旧位图动画，DPI 缩放不再糊上一帧）、**历史回放按需分页加速**（逆序扫 + 凑够一页立刻停，打开大文件不再全表读进内存）、独立行数设置与显示补零、瘦身。 |
 | v2.10 | 2026-11-22 | **数据排版修复**：半截采样点跨块拼接（一次 read 只给半行时续块接回原处）、序号着色含小数点、**r_hint 语义改为「每模组各 N 行」**（原为"每段共 N 行"，多模组会算错）。SOC 数据来源可选（本地 / 主控）。修复历史回放分页跳页。启动链路勘查与代码清理。 |
+| **v3.1** | **2026-12-08** | **命令行 CLI + 动作能力**：新增 `--cli`（Qt 之前早分发、不建窗口），**32 个只读能力**（`cap list` / `describe` / `call`，支持 `--params-json` / `--soc 50` 简写 / `@file.json`）与语义化命令（`version` / `vehicles` / `soc` / `rx` / `parse` / `status` / `doctor` / `mcp-config` / `mcp-payload` / `port list`）；stdout **恰好一个单行 UTF-8 JSON**（`--pretty` 缩进、`--format text` 可读），退出码 `0/1/2/3/4/5/6/99`。**8 个写动作**（开关串口 / 发送 / 录制起停 / 切车号 / 改单项设置 / 导出 CSV）全部要 `--yes`，且**必须由运行中的界面执行**；串口仲裁：同口幂等、异口拒绝 `PORT_BUSY`、建链中拒绝 `OPEN_IN_PROGRESS`、未开串口 `NO_PORT`、蓝牙广播 `BLE_READONLY`。新增安全开关 `cli_control`（**默认关闭**、CLI 无法自我开启），开启后仅监听 `127.0.0.1` 随机端口，退出即删凭据。包体与 v3.0 基本持平。 |
 | **v3.0** | **2026-12-02** | **设置界面重排**：定制功能按「数据显示 / 数据判读 / SOC / 启动与窗口 / 动画」分组并加小标题，逻辑关联的挨在一起；开屏动画挪到启动与窗口旁；日志 / 会话库 / 协议 / MCP 收拢进「数据与接口」。**串口设置可逐项开关**：波特率 / 停止位 / 数据位 / 校验位 / 保留行数 / 六颗动作按钮各自独立显示开关（老配置里隐藏过整组的自动展开）。**赛季改下拉**（2000–2100）。**SOC / 总电压来源文案改为「本地 / 主控」**。悬停提示统一精简并收紧。**并入 v2.11 的全部内容**：数据监控面板（独立浮窗 + 曲线勾选 + JSONL 历史回看，记住上次位置大小）、总电压来源独立可选、整轮标记（三种视图共用一套，锚点用轮内容签名加固）、串口配置卡动作行重做、读串口时保持屏幕唤醒。**代码瘦身**：删冗余与残留分支、简化接收热路径，净减约 4 万行；补齐 137 条字节码验签判据。**包体 45.8MB（安装包 47.2MB），与上一版基本持平**——本版省的是代码与构建垃圾，不是体积。 |
 
 见 [LICENSE](LICENSE)。

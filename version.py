@@ -4,7 +4,7 @@
 避免入口模块被反向 import（main 一被 import 就会拉起 MainWindow）。
 """
 
-VERSION = "3.0"
+VERSION = "3.1"
 
 OWNER_REPO = "Charlie-lee123/CQUFSAEbatteryteam"
 
@@ -44,9 +44,9 @@ SETUP_ASSET_SUFFIX = ".exe"
 #     下载侧拿到 sha256=None，于是每条源都要下完整个 48MB 才被判"服务端没有提供
 #     本版的校验值"→ 用户侧表现就是「更新下载不了」。新解析器已兼容多行，但
 #     **存量客户端改不了**，所以这里保持单行，让新旧客户端都读得懂。
-LATEST_EXE_SHA256 = "2a08c3938a05be97b62903e0c90936c82480f9b39f1651523bd9ed516ad5ae02"
+LATEST_EXE_SHA256 = "29ecf3fa788cc5d6ca5f66c4c2ada29bf8e587cf1166e2ff3917d7ffb1042f5a"
 
 # 当前 Release 里**安装包**的 SHA256（同上，由发布脚本写回；同样必须单行）。
 # 空串 = 尚未记录（同上：更新会明确报错而不是静默跳过）。
-LATEST_SETUP_SHA256 = "2adda9b819c8d2e19760d33f8f712d1cfcf2b0ace44b2115cfcfd43a14b43715"
+LATEST_SETUP_SHA256 = "e886f1aee370f7d9a4c54f653b000590a936e10930dd8ddfe83cf686b1ab3ca5"
 
