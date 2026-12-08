@@ -9943,6 +9943,42 @@ def check_act_p0_regression() -> None:
     assert code == 0 and env["schema"] == "serialassistant.cli/2"
 
 
+def check_act_cli_settings_no_state_pollution() -> None:
+    """CLI 的 settings.set 不允许污染主题 / 材质 / 按钮显隐这三组持久化键。
+
+    2026-12-08 实测回归（定向探针铁证）：``_apply_custom_changes`` 里那段
+    「设置面板点确定后的落盘结果」曾被**无条件**执行，而 CLI 侧不传
+    ``theme_mode``，于是把构造期默认值写回了 QSettings：
+    ``theme_mode dark→None``、``glass 60→0``、``hidden_buttons ["mark"]→[]``，
+    并且 ``glass_chosen`` 被写成 True，连"改默认值后恢复默认"都救不回来。
+
+    这里做源码级守卫断言：这四处落盘必须落在 ``if theme_mode is not None:``
+    块内（出现在其后且缩进更深）。只读 inspect，不建窗口、不碰 QSettings。
+    """
+    import inspect
+    import textwrap
+
+    from main_window import MainWindow
+
+    src = textwrap.dedent(inspect.getsource(MainWindow._apply_custom_changes))
+    lines = src.splitlines()
+    guard = next((i for i, line in enumerate(lines)
+                  if "if theme_mode is not None:" in line), None)
+    assert guard is not None, "找不到 `if theme_mode is not None:` 守卫"
+    guard_indent = len(lines[guard]) - len(lines[guard].lstrip())
+    for needle in ('setValue("theme_mode"', 'setValue("glass"',
+                   'setValue("glass_chosen"', 'setValue("hidden_buttons"',
+                   '_apply_glass(_glass)'):
+        hits = [i for i, line in enumerate(lines) if needle in line]
+        assert hits, f"找不到 {needle}（可能改名了，请同步本断言）"
+        for i in hits:
+            indent = len(lines[i]) - len(lines[i].lstrip())
+            assert i > guard and indent > guard_indent, (
+                f"{needle}（源码第 {i + 1} 行）没有落在 theme_mode 守卫内"
+                f"（缩进 {indent}，守卫缩进 {guard_indent}）："
+                "CLI 改一个无关设置就会污染 theme_mode/glass/hidden_buttons")
+
+
 CHECKS = [
     ("v2.11 四功能（电压来源/工况/防息屏/标记）", check_v211_features),
     ("HEX 编解码", check_hex_codec),
@@ -10014,6 +10050,7 @@ CHECKS = [
     ("ACT CLI 缺 --yes 门控", check_act_yes_gate_cli),
     ("ACT 无 GUI 不碰硬件", check_act_no_gui_never_touches_hardware),
     ("ACT P0 回归", check_act_p0_regression),
+    ("ACT CLI 改设置不污染主题材质按钮", check_act_cli_settings_no_state_pollution),
 ]
 
 

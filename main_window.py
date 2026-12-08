@@ -10434,19 +10434,28 @@ class MainWindow(QMainWindow):
         if changes:
             app_log.info("定制配置更新: "
                          + ", ".join(f"{k}={v}" for k, v in changes.items()))
-        self._theme_mode = theme_mode
-        _glass = self._settings_values[1]
-        self._hidden_buttons = set(self._settings_hidden)
-        self._apply_button_visibility()
-        self._settings.setValue("theme_mode", theme_mode)
-        # 「保留行数」不在这个面板里了，别再往设置里写 —— 它由串口配置栏那枚
-        # 数字框自己负责落盘（见 _save_settings）。
-        # glass_chosen 是"用户在面板里亲手选过一次"的标记：只要它在了，
-        # 以后启动就再也不会拿旧默认值去覆盖他的选择（见 _restore_settings）。
-        self._settings.setValue("glass", _glass)
-        self._settings.setValue("glass_chosen", True)
-        self._settings.setValue("hidden_buttons", sorted(self._hidden_buttons))
-        self._apply_glass(_glass)
+        # ⛔⛔ 这一整块是「设置面板点确定后的落盘结果」——只有面板真正走过一遭
+        #     （theme_mode 非 None）才存在。CLI 的 settings.set 只改一个键，没有
+        #     面板结果，**绝不能**拿构造期的默认值（_settings_values 初始
+        #     ("system", 0)、_settings_hidden 初始 []）去覆盖用户的主题、材质
+        #     强度、按钮显隐。实测（2026-12-08 定向探针）：一次无关的
+        #     `act settings set soc_show` 会把 theme_mode dark→None、glass 60→0、
+        #     hidden_buttons ["mark"]→[]，而且 glass_chosen 被写成 True，
+        #     让「改默认值后恢复默认」的机制也救不回来。
+        if theme_mode is not None:
+            self._theme_mode = theme_mode
+            _glass = self._settings_values[1]
+            self._hidden_buttons = set(self._settings_hidden)
+            self._apply_button_visibility()
+            self._settings.setValue("theme_mode", theme_mode)
+            # 「保留行数」不在这个面板里了，别再往设置里写 —— 它由串口配置栏那枚
+            # 数字框自己负责落盘（见 _save_settings）。
+            # glass_chosen 是"用户在面板里亲手选过一次"的标记：只要它在了，
+            # 以后启动就再也不会拿旧默认值去覆盖他的选择（见 _restore_settings）。
+            self._settings.setValue("glass", _glass)
+            self._settings.setValue("glass_chosen", True)
+            self._settings.setValue("hidden_buttons", sorted(self._hidden_buttons))
+            self._apply_glass(_glass)
         if "material" in changes:
             # 材质在拖动/选择时已实时预览过，这里按**落盘后的值**再走一次正式入口
             self._apply_material(customization.get("material"))
